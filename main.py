@@ -6,6 +6,7 @@ import os
 import random
 import secrets
 import time
+from collections import defaultdict, deque
 from contextlib import suppress
 from datetime import datetime, timezone
 from functools import partial
@@ -15,21 +16,24 @@ from aiogram import Bot, Dispatcher, F
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ChatAction, ChatType, ParseMode
 from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
-from aiogram.filters import CommandStart
+from aiogram.filters import Command, CommandStart
 from aiogram.types import (
-    BotCommand, BufferedInputFile, BusinessConnection, CallbackQuery, FSInputFile,
+    BotCommand, BufferedInputFile, BusinessConnection, CallbackQuery, ErrorEvent, FSInputFile,
     InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto, InputProfilePhotoStatic,
-    Message,
+    LabeledPrice, Message, PreCheckoutQuery,
 )
 from dotenv import load_dotenv
 from PIL import Image, ImageDraw, ImageFont
 
+load_dotenv()  # до импорта модулей, читающих переменные
+
+import admin
+import billing
 import storage
 from checker import CheckResult, FileResult, analyze_url, check_file, escape, extract_urls
 from extras import read_qr, scam_signs
 from texts import QUIZ, TEXTS
 
-load_dotenv()
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 SB_KEY = os.getenv("SAFE_BROWSING_KEY", "").strip()
 VT_KEY = os.getenv("VIRUSTOTAL_KEY", "").strip()
@@ -44,11 +48,18 @@ CAPTCHA_BLOCK = 60  # секунд
 MAX_IMAGE = 10 * 1024 * 1024
 ICONS = {"safe": "🟢", "warning": "🟡", "danger": "🔴"}
 
+RATE_LIMIT = 8          # проверок в минуту от одного человека
+
 dp = Dispatcher()
+dp.include_router(admin.router)
 captchas: dict = {}     # user_id -> {"code": str, "fails": int, "blocked_until": float}
 file_ids: dict = {}     # путь к картинке или стикеру -> file_id в Telegram
 connections: dict = {}  # business_connection_id -> BusinessConnection
 bot_username = ""
+recent: dict = defaultdict(deque)  # user_id -> время последних проверок
+report_cache: dict = {}            # номер -> CheckResult для подробного отчёта
+referrals: dict = {}               # новый пользователь -> кто пригласил
+premium_notices: dict = {}         # владелец чата -> когда напоминали о Premium
 
 
 def guess_lang(user) -> str:
@@ -101,18 +112,24 @@ def back_kb(lang: str) -> InlineKeyboardMarkup:
     return keyboard([(TEXTS[lang]["btn_back"], "screen:menu")])
 
 
-def screen(name: str, lang: str, mode: str = "chat") -> tuple:
+def screen(name: str, lang: str, mode: str = "chat", admin_button: bool = False,
+           upsell: bool = False) -> tuple:
     """(картинка, подпись, кнопки) для экрана."""
     t = TEXTS[lang]
     if name == "menu":
+        rows = [[(t["btn_premium"], "premium")]] if billing.enabled() else []
+        if admin_button:
+            rows.append([("🛠 Админ-панель", "admin")])
         return "menu", t["menu"], keyboard(
             [(t["btn_connect"], "screen:connect")],
             [(t["btn_link"], "screen:link"), (t["btn_file"], "screen:file"), (t["btn_qr"], "screen:qr")],
             [(t["btn_history"], "history"), (t["btn_quiz"], "quiz:0:0")],
             [(t["btn_guide"], "screen:guide"), (t["btn_help"], "screen:help")],
-            [(t["btn_lang"], "screen:lang")])
+            *rows,
+            [(t["btn_lang"], "screen:lang"), (t["btn_terms"], "terms")])
     if name == "connect":
-        return "connect", t["connect"].format(bot=bot_username), keyboard(
+        note = t["connect_premium"] if upsell else ""
+        return "connect", t["connect"].format(bot=bot_username) + note, keyboard(
             [(t["btn_group"], f"https://t.me/{bot_username}?startgroup=true")],
             [(t[f"btn_mode_{mode}"], "mode")],
             [(t["btn_back"], "screen:menu")])
@@ -141,8 +158,14 @@ async def show(message: Message, lang: str, picture: str, caption: str, markup) 
         file_ids[path] = edited.photo[-1].file_id
 
 
-async def send_screen(message: Message, name: str, lang: str) -> None:
-    await send_picture(message.answer_photo, lang, *screen(name, lang))
+async def screen_for(user_id: int, name: str, lang: str) -> tuple:
+    return screen(name, lang, await storage.get_alert_mode(user_id), billing.is_admin(user_id),
+                  not await billing.is_premium(user_id))
+
+
+async def send_screen(message: Message, name: str, lang: str, user_id: int = 0) -> None:
+    # message.chat.id в личке совпадает с id пользователя
+    await send_picture(message.answer_photo, lang, *await screen_for(user_id or message.chat.id, name, lang))
 
 
 # ---------- капча ----------
@@ -202,6 +225,7 @@ async def on_captcha(call: CallbackQuery, lang: str) -> None:
     if state and state["code"] and call.data.split(":", 1)[1] == state["code"]:
         captchas.pop(user_id)
         await storage.save_user(user_id, "verified", 1)
+        await reward_referrer(call.bot, user_id)
         await send_sticker(call.message, "hello")
         await send_screen(call.message, "menu" if saved_lang else "lang", lang)
         return
@@ -223,6 +247,12 @@ async def require_captcha(handler, event, data):
     user = event.from_user
     verified, lang = await storage.get_user(user.id) if user else (False, None)
     data["lang"] = lang or guess_lang(user)
+    if isinstance(event, Message):
+        if event.successful_payment:  # оплату нельзя терять ни при каких условиях
+            return await handler(event, data)
+        text = event.text or ""
+        if not verified and text.startswith("/start ref_") and text[11:].isdigit():
+            referrals[user.id] = int(text[11:])
     is_answer = isinstance(event, CallbackQuery) and (event.data or "").startswith("captcha:")
     if is_private(message) and not verified and not is_answer:
         if isinstance(event, CallbackQuery):
@@ -271,6 +301,9 @@ def format_url_result(r: CheckResult, lang: str) -> str:
             f"<code>{escape(r.domain[:100] or r.url[:100])}</code>"]
     if r.threat_type:
         head.append(f"{t['threat']}: {t['threats'].get(r.threat_type, r.threat_type)}")
+    if not r.official:
+        filled = round(r.risk_score / 10)
+        head.append(f"{t['risk']}: {'▰' * filled}{'▱' * (10 - filled)} {r.risk_score}/100")
     order = {"critical": 0, "warning": 1}
     reasons = [reason_line(t, t["url_flags"].get(f.code, f.text).format(**f.meta), f.code)
                for f in sorted(r.flags, key=lambda f: order.get(f.level, 2))]
@@ -312,10 +345,10 @@ def image_of(message: Message):
 
 
 async def url_report(url: str, lang: str):
-    """(вердикт, подозрительно ли, подпись, что записать в историю)."""
+    """(вердикт, подозрительно ли, подпись, что записать в историю, полный результат)."""
     result = await analyze_url(url, SB_KEY, VT_KEY)
     return (verdict_of({f.level for f in result.flags}), url_is_suspicious(result),
-            format_url_result(result, lang), result.domain or url)
+            format_url_result(result, lang), result.domain or url, result)
 
 
 async def reports(bot: Bot, message: Message, lang: str):
@@ -334,30 +367,30 @@ async def reports(bot: Bot, message: Message, lang: str):
         for content in codes[:3]:
             if content.lower().startswith("tg://login"):
                 yield ("danger", True, build_caption(
-                    [f"<b>{t['danger']}</b>"], [reason_line(t, t["tg_login"], "tg_login")], []), "QR tg://login")
+                    [f"<b>{t['danger']}</b>"], [reason_line(t, t["tg_login"], "tg_login")], []), "QR tg://login", None)
             elif content.lower().startswith(("http://", "https://")):
                 urls.append(content)
             elif is_private(message):
-                yield ("safe", False, f"🔳 <b>{t['qr_found']}</b>\n<code>{escape(content[:600])}</code>\n{t['qr_text']}", "QR")
+                yield ("safe", False, f"🔳 <b>{t['qr_found']}</b>\n<code>{escape(content[:600])}</code>\n{t['qr_text']}", "QR", None)
         if not codes and is_private(message) and not urls and message.photo:
-            yield (None, False, t["no_qr"], "")
+            yield (None, False, t["no_qr"], "", None)
     media = message.document or message.video or message.audio or message.voice or message.animation
     if media and not (image and message.document and urls):
         result = await check_file(bot, message, VT_KEY)
         yield (verdict_of({level for level, _, _ in result.flags}), file_is_suspicious(result),
-               format_file_result(result, lang), result.name)
+               format_file_result(result, lang), result.name, None)
     signs = scam_signs(message.text or message.caption)
     if signs:
         yield ("warning", True, build_caption(
             [f"<b>{t['warning']}: {t['scam_title']}</b>"],
-            [reason_line(t, t["scam"][s], s) for s in signs], []), t["scam_title"])
+            [reason_line(t, t["scam"][s], s) for s in signs], []), t["scam_title"], None)
     for url in list(dict.fromkeys(urls))[:5]:
         try:
             yield await url_report(url, lang)
         except Exception:
             logger.exception("URL check failed")
             if is_private(message):
-                yield (None, False, t["check_failed"], "")
+                yield (None, False, t["check_failed"], "", None)
 
 
 # ---------- кнопки и личные сообщения ----------
@@ -365,6 +398,7 @@ async def reports(bot: Bot, message: Message, lang: str):
 @dp.message(CommandStart())
 async def cmd_start(message: Message, lang: str) -> None:
     if is_private(message):
+        admin.state.clear()
         await send_sticker(message, "hello")
         await send_screen(message, "menu", lang)
 
@@ -372,8 +406,7 @@ async def cmd_start(message: Message, lang: str) -> None:
 @dp.callback_query(F.data.startswith("screen:"))
 async def on_screen(call: CallbackQuery, lang: str) -> None:
     await call.answer()
-    mode = await storage.get_alert_mode(call.from_user.id)
-    await show(call.message, lang, *screen(call.data.split(":", 1)[1], lang, mode))
+    await show(call.message, lang, *await screen_for(call.from_user.id, call.data.split(":", 1)[1], lang))
 
 
 @dp.callback_query(F.data == "mode")
@@ -381,14 +414,15 @@ async def on_mode(call: CallbackQuery, lang: str) -> None:
     mode = "me" if await storage.get_alert_mode(call.from_user.id) == "chat" else "chat"
     await storage.save_user(call.from_user.id, "alert_mode", mode)
     await call.answer()
-    await show(call.message, lang, *screen("connect", lang, mode))
+    await show(call.message, lang, *await screen_for(call.from_user.id, "connect", lang))
 
 
 @dp.callback_query(F.data == "menu_new")
 async def on_menu_new(call: CallbackQuery, lang: str) -> None:
     # новое сообщение, чтобы результат проверки остался в чате
     await call.answer()
-    await send_screen(call.message, "menu", lang)
+    admin.state.clear()
+    await send_screen(call.message, "menu", lang, call.from_user.id)
 
 
 @dp.callback_query(F.data.startswith("lang:"))
@@ -398,7 +432,7 @@ async def on_lang(call: CallbackQuery) -> None:
         return
     await storage.save_user(call.from_user.id, "lang", lang)
     await call.answer(TEXTS[lang]["lang_saved"])
-    await show(call.message, lang, *screen("menu", lang))
+    await show(call.message, lang, *await screen_for(call.from_user.id, "menu", lang))
 
 
 @dp.callback_query(F.data.startswith("guide:"))
@@ -461,9 +495,183 @@ async def on_answer(call: CallbackQuery, lang: str) -> None:
     await show(call.message, lang, *quiz_screen(lang, number + 1, score + right, note))
 
 
+# ---------- отчёт, Premium и оплата ----------
+
+def too_fast(user_id: int) -> bool:
+    times, now = recent[user_id], time.time()
+    while times and now - times[0] > 60:
+        times.popleft()
+    if len(times) >= RATE_LIMIT and not billing.is_admin(user_id):
+        return True
+    times.append(now)
+    return False
+
+
+def remember(result: CheckResult) -> int:
+    key = secrets.randbits(32)
+    report_cache[key] = result
+    while len(report_cache) > 1000:
+        report_cache.pop(next(iter(report_cache)))
+    return key
+
+
+def format_details(r: CheckResult, lang: str) -> str:
+    t = TEXTS[lang]
+    unknown = t["d_unknown"]
+    ssl = unknown if r.ssl_valid is None else (
+        f"✅ {escape(r.ssl_issuer or '')}, {r.ssl_days_left} {t['d_ssl_days']}" if r.ssl_valid else "❌")
+    lines = [t["details_title"], "",
+             f"{t['d_domain']}: <code>{escape(r.domain[:100])}</code>",
+             f"{t['d_age']}: {r.domain_age if r.domain_age is not None else unknown}",
+             f"{t['d_ip']}: <code>{r.ip or unknown}</code>",
+             f"{t['d_ssl']}: {ssl}"]
+    chain = r.redirect_chain + [r.final_url]
+    if len(chain) > 1:
+        lines += ["", f"<b>{t['d_redirects']}</b>"]
+        lines += [f"{i}. {escape(url[:80])}" for i, url in enumerate(chain[:5], 1)]
+    names = {"urlhaus": "URLhaus", "urlscan": "urlscan.io", "safe_browsing": "Google Safe Browsing",
+             "virustotal": "VirusTotal"}
+    lines += ["", f"<b>{t['d_sources']}</b>"]
+    for key, name in names.items():
+        data = r.reputation.get(key)
+        if data is None:
+            state = unknown
+        else:
+            bad = data.get("listed") or data.get("malicious") or data.get("matches") or data.get("phishing")
+            state = f"🔴 {t['d_listed']}" if bad else f"🟢 {t['d_clean']}"
+        lines.append(f"{name}: {state}")
+    return "\n".join(lines)
+
+
+async def send_premium(message: Message, user_id: int, lang: str) -> None:
+    if not billing.enabled():
+        await send_screen(message, "menu", lang, user_id)
+        return
+    t = TEXTS[lang]
+    until = await storage.premium_until(user_id)
+    rows = []
+    if until > time.time():
+        status = t["status_premium"].format(date=f"{datetime.fromtimestamp(until, timezone.utc):%d.%m.%Y}")
+        if await storage.last_charge(user_id):
+            rows.append([(t["btn_cancel_sub"], "cancel_sub")])
+    else:
+        status = t["status_free"].format(used=await storage.used_today(user_id), free=billing.FREE_DAILY)
+        link = await message.bot.create_invoice_link(
+            title="Link Guard Premium", description=t["short"], payload="premium", currency="XTR",
+            prices=[LabeledPrice(label="Premium", amount=billing.PRICE)], subscription_period=billing.PERIOD)
+        rows.append([(t["btn_buy"].format(price=f"{billing.PRICE} ⭐"), link)])
+    rows += [[(t["btn_invite"], "invite")], [(t["btn_terms"], "terms"), (t["btn_back"], "screen:menu")]]
+    await show(message, lang, "premium", t["premium"].format(free=billing.FREE_DAILY, status=status),
+               keyboard(*rows))
+
+
+@dp.callback_query(F.data == "premium")
+async def on_premium(call: CallbackQuery, lang: str) -> None:
+    await call.answer()
+    await send_premium(call.message, call.from_user.id, lang)
+
+
+@dp.callback_query(F.data == "invite")
+async def on_invite(call: CallbackQuery, lang: str) -> None:
+    await call.answer()
+    text = TEXTS[lang]["invite"].format(days=billing.REFERRAL_DAYS, limit=billing.REFERRAL_LIMIT,
+                                        link=f"https://t.me/{bot_username}?start=ref_{call.from_user.id}")
+    await show(call.message, lang, "premium", text, keyboard([(TEXTS[lang]["btn_back"], "premium")]))
+
+
+async def reward_referrer(bot: Bot, new_user: int) -> None:
+    inviter = referrals.pop(new_user, None)
+    if not billing.enabled() or not inviter or inviter == new_user:
+        return
+    verified, lang = await storage.get_user(inviter)
+    if not verified or not await storage.add_referral(inviter, billing.REFERRAL_LIMIT):
+        return
+    await storage.extend_premium(inviter, billing.REFERRAL_DAYS)
+    with suppress(TelegramAPIError):
+        await bot.send_message(inviter, TEXTS[lang or "ru"]["invited"].format(days=billing.REFERRAL_DAYS))
+
+
+def terms_text(lang: str) -> str:
+    t = TEXTS[lang]
+    return t["terms"].format(price=billing.PRICE, support=escape(billing.SUPPORT or t["support_default"]))
+
+
+@dp.callback_query(F.data == "terms")
+async def on_terms(call: CallbackQuery, lang: str) -> None:
+    await call.answer()
+    await show(call.message, lang, "guide", terms_text(lang), back_kb(lang))
+
+
+@dp.message(Command("terms", "paysupport"))  # эти команды Telegram требует от платных ботов
+async def cmd_terms(message: Message, lang: str) -> None:
+    await message.answer(terms_text(lang))
+
+
+@dp.callback_query(F.data.startswith("details:"))
+async def on_details(call: CallbackQuery, lang: str) -> None:
+    await call.answer()
+    if not await billing.is_premium(call.from_user.id):
+        await send_premium(call.message, call.from_user.id, lang)
+        return
+    result = report_cache.get(int(call.data.split(":")[1]))
+    text = format_details(result, lang) if result else TEXTS[lang]["details_gone"]
+    await call.message.reply(text, reply_markup=keyboard([(TEXTS[lang]["btn_menu"], "menu_new")]))
+
+
+@dp.pre_checkout_query()
+async def on_pre_checkout(query: PreCheckoutQuery) -> None:
+    ok = (billing.enabled() and query.invoice_payload == "premium"
+          and query.currency == "XTR" and query.total_amount == billing.PRICE)
+    await query.answer(ok=ok, error_message=None if ok else "The price has changed, open Premium again.")
+
+
+@dp.message(F.successful_payment)
+async def on_payment(message: Message, lang: str) -> None:
+    payment, user_id = message.successful_payment, message.from_user.id
+    if not await storage.add_payment(payment.telegram_payment_charge_id, user_id, payment.total_amount):
+        return
+    until = payment.subscription_expiration_date or time.time() + billing.PERIOD
+    until = max(until, await storage.premium_until(user_id))  # бонусные дни не сгорают
+    await storage.save_user(user_id, "premium_until", until)
+    date = f"{datetime.fromtimestamp(until, timezone.utc):%d.%m.%Y}"
+    await send_sticker(message, "safe")
+    await message.answer(TEXTS[lang]["paid"].format(date=date),
+                         reply_markup=keyboard([(TEXTS[lang]["btn_menu"], "menu_new")]))
+
+
+@dp.callback_query(F.data == "cancel_sub")
+async def on_cancel_sub(call: CallbackQuery, lang: str) -> None:
+    charge_id = await storage.last_charge(call.from_user.id)
+    try:
+        await call.bot.edit_user_star_subscription(
+            user_id=call.from_user.id, telegram_payment_charge_id=charge_id, is_canceled=True)
+    except TelegramAPIError:
+        logger.exception("Could not cancel a subscription")
+        await call.answer(TEXTS[lang]["error"], show_alert=True)
+        return
+    await call.answer(TEXTS[lang]["sub_canceled"], show_alert=True)
+
+
+@dp.errors()
+async def on_error(event: ErrorEvent) -> bool:
+    logger.error("Update failed", exc_info=event.exception)
+    update = event.update
+    source = update.message or update.callback_query
+    if source and source.from_user:
+        lang = guess_lang(source.from_user)
+        with suppress(TelegramAPIError):
+            if update.callback_query:
+                await source.answer(TEXTS[lang]["error"])
+            elif is_private(source):
+                await source.answer(TEXTS[lang]["error"])
+    return True
+
+
 @dp.message()
 async def on_message(message: Message, bot: Bot, lang: str) -> None:
     private = is_private(message)
+    if private and await admin.handle_input(message):
+        return
     media = (message.photo or message.document or message.video or message.audio
              or message.voice or message.animation)
     if private and not (media or message_urls(message) or scam_signs(message.text or message.caption)):
@@ -471,11 +679,19 @@ async def on_message(message: Message, bot: Bot, lang: str) -> None:
         return
     progress = None
     if private:
+        if too_fast(message.from_user.id):
+            await message.answer(TEXTS[lang]["slow"])
+            return
+        if not await billing.take_check(message.from_user.id):
+            t = TEXTS[lang]
+            await send_picture(message.answer_photo, lang, "premium", t["limit"].format(free=billing.FREE_DAILY),
+                               keyboard([(t["btn_premium"], "premium")], [(t["btn_menu"], "menu_new")]))
+            return
         await bot.send_chat_action(message.chat.id, ChatAction.TYPING)
         progress = await send_sticker(message, "scan")
     markup = keyboard([(TEXTS[lang]["btn_menu"], "menu_new")]) if private else None
     first = True
-    async for verdict, suspicious, text, target in reports(bot, message, lang):
+    async for verdict, suspicious, text, target, result in reports(bot, message, lang):
         if not (private or suspicious):  # в группах отвечаем только на подозрительное
             continue
         if progress:
@@ -490,7 +706,11 @@ async def on_message(message: Message, bot: Bot, lang: str) -> None:
             if first:
                 await send_sticker(message, verdict)
                 first = False
-        await send_picture(message.answer_photo, lang, verdict, text, markup)
+        buttons = markup
+        if private and result and not result.official:
+            t = TEXTS[lang]
+            buttons = keyboard([(t["btn_details"], f"details:{remember(result)}")], [(t["btn_menu"], "menu_new")])
+        await send_picture(message.answer_photo, lang, verdict, text, buttons)
     if progress:
         with suppress(TelegramAPIError):
             await progress.delete()
@@ -541,7 +761,14 @@ async def on_business_message(message: Message, bot: Bot) -> None:
         return
     _, lang = await storage.get_user(owner)
     lang = lang or guess_lang(connection.user)
-    async for verdict, suspicious, text, target in reports(bot, message, lang):
+    if not await billing.is_premium(owner):
+        if time.time() - premium_notices.get(owner, 0) > 86400:
+            premium_notices[owner] = time.time()
+            with suppress(TelegramAPIError):
+                await bot.send_message(connection.user_chat_id, TEXTS[lang]["chat_needs_premium"],
+                                       reply_markup=keyboard([(TEXTS[lang]["btn_premium"], "premium")]))
+        return
+    async for verdict, suspicious, text, target, _ in reports(bot, message, lang):
         if suspicious:
             await storage.add_check(owner, target, verdict)
             await alert(bot, message, connection, lang, verdict, text)

@@ -76,6 +76,11 @@ def prop(kind, t):
                 f'<g transform="translate(322 268) scale({1 + .08 * wave})" filter="url(#drop)">'
                 '<path d="M0 -56 L56 44 Q60 54 48 54 L-48 54 Q-60 54 -56 44Z" fill="url(#accent)" stroke="#fff" stroke-width="8" stroke-linejoin="round"/>'
                 '<path d="M0 -20 v34" stroke="#fff" stroke-width="13" stroke-linecap="round"/><circle cy="34" r="8" fill="#fff"/></g>')
+    if kind == "crown":
+        return (hand(72, 300, 10) + hand(332, 284 + wave * 6, -20) +
+                f'<g transform="translate(200 {62 + wave * 3}) rotate(-6)" filter="url(#drop)">'
+                '<path d="M-58 16 L-66 -40 L-28 -12 L0 -52 L28 -12 L66 -40 L58 16Z" fill="#ffc93c" stroke="#fff" stroke-width="7" stroke-linejoin="round"/>'
+                '<circle cy="-4" r="8" fill="#fff"/></g>')
     if kind == "heart":
         s = 1 + .12 * max(0, math.sin(4 * math.pi * t))
         return (f'<g transform="translate(200 325) scale({s})" filter="url(#drop)">'
@@ -114,6 +119,7 @@ SCREENS = {
     "menu": ("blue", "happy", "wave"), "link": ("cyan", "normal", "magnifier"),
     "file": ("violet", "normal", "magnifier"), "connect": ("pink", "wink", "shield"),
     "guide": ("teal", "happy", "shield"), "history": ("violet", "wink", "wave"),
+    "premium": ("amber", "wink", "crown"),
     "lang": ("blue", "happy", "heart"), "safe": ("green", "happy", "heart"),
     "warning": ("amber", "worried", "bang"), "danger": ("red", "alarm", "stop"),
 }
@@ -134,6 +140,7 @@ COPY = {
         "connect": ("Защита<br>ваших чатов", "Предупрежу, если пришлют опасное", "Личные|Группы"),
         "guide": ("Гид по<br>защите", "Как не отдать аккаунт мошенникам", "Простые правила"),
         "history": ("История<br>проверок", "Всё, что мы проверили вместе", "Статистика"),
+        "premium": ("Link Guard<br>Premium", "Полная защита без ограничений", "Безлимит|Чаты 24/7|Отчёты"),
         "lang": ("Выберите<br>язык", "Choose your language", "RU|EN|UA|ES"),
         "safe": ("Всё<br>спокойно", "Явных угроз не найдено", "Но будьте внимательны"),
         "warning": ("Будьте<br>осторожны", "Есть подозрительные признаки", "Проверьте отправителя"),
@@ -146,6 +153,7 @@ COPY = {
         "connect": ("Protect<br>your chats", "I warn you when something is off", "Private|Groups"),
         "guide": ("Safety<br>guide", "Keep your account away from scammers", "Simple rules"),
         "history": ("Check<br>history", "Everything we have checked together", "Statistics"),
+        "premium": ("Link Guard<br>Premium", "Full protection with no limits", "Unlimited|Chats 24/7|Reports"),
         "lang": ("Choose<br>language", "Выберите язык", "RU|EN|UA|ES"),
         "safe": ("All<br>clear", "No obvious threats found", "Stay attentive"),
         "warning": ("Be<br>careful", "There are suspicious signs", "Check the sender"),
@@ -158,6 +166,7 @@ COPY = {
         "connect": ("Захист<br>ваших чатів", "Попереджу, якщо надішлють небезпечне", "Особисті|Групи"),
         "guide": ("Гід із<br>захисту", "Як не віддати акаунт шахраям", "Прості правила"),
         "history": ("Історія<br>перевірок", "Усе, що ми перевірили разом", "Статистика"),
+        "premium": ("Link Guard<br>Premium", "Повний захист без обмежень", "Безліміт|Чати 24/7|Звіти"),
         "lang": ("Оберіть<br>мову", "Choose your language", "RU|EN|UA|ES"),
         "safe": ("Усе<br>спокійно", "Явних загроз не знайдено", "Але будьте уважні"),
         "warning": ("Будьте<br>обережні", "Є підозрілі ознаки", "Перевірте відправника"),
@@ -170,6 +179,7 @@ COPY = {
         "connect": ("Protege<br>tus chats", "Te aviso si llega algo peligroso", "Privados|Grupos"),
         "guide": ("Guía de<br>seguridad", "Que no te roben la cuenta", "Reglas sencillas"),
         "history": ("Tu<br>historial", "Todo lo que hemos revisado juntos", "Estadísticas"),
+        "premium": ("Link Guard<br>Premium", "Protección completa sin límites", "Sin límites|Chats 24/7|Informes"),
         "lang": ("Elige tu<br>idioma", "Choose your language", "RU|EN|UA|ES"),
         "safe": ("Todo<br>en orden", "No hay amenazas evidentes", "Sigue atento"),
         "warning": ("Ten<br>cuidado", "Hay señales sospechosas", "Comprueba quién lo envía"),
