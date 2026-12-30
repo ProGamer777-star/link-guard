@@ -28,7 +28,7 @@ URL_RE = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
 
 OFFICIAL_DOMAINS = {
     "t.me", "telegram.org", "telegram.me", "telegram.dog",
-    "fragment.com", "tg.dev", "tx.me", "telegra.ph",
+    "fragment.com", "tg.dev", "tx.me",
     "telesco.pe", "ton.org", "tonkeeper.com", "getgems.io",
     "opensea.io", "blur.io", "magiceden.io", "tonapi.io",
     "telegram-cdn.org", "cdn-telegram.org",
@@ -56,7 +56,56 @@ SHORTENERS = {
 
 SHADY_DOMAIN_CODES = {
     "punycode", "mixed_script", "brand", "fresh_domain", "young_domain", "tld", "ip",
+    "typosquat", "userinfo",
 }
+
+
+# сайты, под которые чаще всего подделываются адреса с опечаткой
+POPULAR_DOMAINS = {
+    "steamcommunity.com", "steampowered.com", "paypal.com", "google.com", "telegram.org",
+    "instagram.com", "facebook.com", "whatsapp.com", "apple.com", "microsoft.com", "amazon.com",
+    "youtube.com", "netflix.com", "discord.com", "roblox.com", "binance.com", "github.com",
+    "sberbank.ru", "tinkoff.ru", "gosuslugi.ru", "avito.ru", "yandex.ru", "privatbank.ua",
+}
+MAX_PAGE = 1_000_000  # байт страницы достаточно для поиска форм
+CACHE_TTL = 600
+_cache: dict = {}
+
+
+def _plain(label: str) -> str:
+    """Убирает визуальные подмены: rn вместо m, цифры вместо букв."""
+    return label.replace("rn", "m").replace("vv", "w").translate(str.maketrans("015", "ols"))
+
+
+def _one_typo(a: str, b: str) -> bool:
+    """Одна замена, вставка, пропуск или перестановка соседних букв."""
+    if a == b or abs(len(a) - len(b)) > 1:
+        return False
+    i = 0
+    while i < min(len(a), len(b)) and a[i] == b[i]:
+        i += 1
+    if len(a) != len(b):
+        short, long = sorted((a, b), key=len)
+        return short[i:] == long[i + 1:]
+    swapped = a[i:i + 2] == b[i:i + 2][::-1] and a[i + 2:] == b[i + 2:]
+    return a[i + 1:] == b[i + 1:] or swapped
+
+
+def typosquat_of(registered: str) -> Optional[str]:
+    """Настоящий домен, под который подделан registered."""
+    if registered in POPULAR_DOMAINS:
+        return None
+    label = registered.split(".")[0]
+    for real in sorted(POPULAR_DOMAINS):
+        name = real.split(".")[0]
+        if label != name and (_plain(label) == name or (len(name) >= 6 and _one_typo(label, name))):
+            return real
+    return None
+
+
+def _host(url: str) -> str:
+    # hostname, а не netloc: в https://telegram.org:443@evil.com сайт — evil.com
+    return _norm(urlparse(url).hostname or "")
 
 
 @dataclass
@@ -150,12 +199,12 @@ async def _block_private(request: httpx.Request) -> None:
 
 
 async def _expand_shortener(client, url: str) -> str:
-    d = _norm(urlparse(url).netloc.split(":")[0])
+    d = _host(url)
     if d not in SHORTENERS:
         return url
     try:
-        r = await client.get(url, follow_redirects=True, timeout=TIMEOUT)
-        return str(r.url)
+        async with client.stream("GET", url, follow_redirects=True, timeout=TIMEOUT) as r:
+            return str(r.url)
     except Exception:
         return url
 
@@ -223,12 +272,17 @@ async def _inspect_page(client, url: str) -> dict:
         "has_qr": False, "mentions_telegram": False, "redirect_chain": [],
     }
     try:
-        r = await client.get(url, follow_redirects=True, timeout=TIMEOUT)
+        body = bytearray()
+        async with client.stream("GET", url, follow_redirects=True, timeout=TIMEOUT) as r:
+            async for chunk in r.aiter_bytes():
+                body += chunk
+                if len(body) >= MAX_PAGE:
+                    break
         info["reachable"] = True
         info["final_url"] = str(r.url)
-        info["final_domain"] = _norm(urlparse(str(r.url)).netloc.split(":")[0])
+        info["final_domain"] = _host(str(r.url))
         info["redirect_chain"] = [str(h.url) for h in r.history]
-        h = r.text.lower()
+        h = body.decode(r.encoding or "utf-8", errors="replace").lower()
         info["asks_password"] = 'type="password"' in h or "type='password'" in h
         info["asks_code"] = any(k in h for k in [
             'name="code"', 'name="otp"', 'name="pin"',
@@ -327,9 +381,9 @@ def _calc_risk(flags: list) -> int:
     score = 0
     for f in flags:
         if f.level == "critical":
-            score += 25
+            score += 50
         elif f.level == "warning":
-            score += 10
+            score += 20
         elif f.level == "info":
             score += 2
     return min(score, 100)
@@ -348,6 +402,22 @@ def _risk_level(score: int) -> str:
 
 
 async def analyze_url(url: str, sb_key: str = "", vt_key: str = "") -> CheckResult:
+    """Проверка ссылки; повторные запросы того же адреса берутся из кэша."""
+    cached = _cache.get(url)
+    if cached and time.time() - cached.timestamp < CACHE_TTL:
+        return cached
+    result = await _analyze_url(url, sb_key, vt_key)
+    if len(_cache) >= 500:
+        _cache.clear()
+    _cache[url] = result
+    return result
+
+
+async def _none():
+    return None
+
+
+async def _analyze_url(url: str, sb_key: str, vt_key: str) -> CheckResult:
     r = CheckResult(url=url, final_url=url, domain="", registered="", timestamp=time.time())
 
     async with httpx.AsyncClient(headers={"User-Agent": USER_AGENT}, follow_redirects=False,
@@ -357,7 +427,7 @@ async def analyze_url(url: str, sb_key: str = "", vt_key: str = "") -> CheckResu
             r.expanded_from = url
             r.final_url = expanded
 
-        domain = _norm(urlparse(r.final_url).netloc.split(":")[0])
+        domain = _host(r.final_url)
         r.domain = domain
         sub, dom, suffix, registered = _parts(domain)
         r.registered = registered
@@ -371,12 +441,19 @@ async def analyze_url(url: str, sb_key: str = "", vt_key: str = "") -> CheckResu
         if not registered:
             return r
 
-        if _is_official(domain):
+        userinfo = urlparse(r.final_url).username is not None
+        if _is_official(domain) and not userinfo:
             r.official = True
             r.flags.append(Flag("ok", "official", "Официальный домен"))
             r.risk_level = "ok"
             return r
 
+        if userinfo:
+            r.flags.append(Flag("critical", "userinfo", "Настоящий адрес спрятан после @"))
+        real = typosquat_of(registered)
+        if real:
+            r.flags.append(Flag("critical", "typosquat", f"Похоже на {real}, но это не он",
+                                meta={"real": real}))
         if "xn--" in domain:
             r.flags.append(Flag("critical", "punycode", "Punycode в домене"))
         if _has_mixed_script(domain):
@@ -391,7 +468,10 @@ async def analyze_url(url: str, sb_key: str = "", vt_key: str = "") -> CheckResu
         if sub.count(".") >= 2:
             r.flags.append(Flag("warning", "subdomain", "Глубокий поддомен"))
 
-        age = await _rdap_age(client, registered)
+        # сетевые проверки идут параллельно: так ответ приходит в разы быстрее
+        age, r.ip, ssl_info, page = await asyncio.gather(
+            _rdap_age(client, registered), _resolve_dns(domain),
+            _ssl_check(domain), _inspect_page(client, r.final_url))
         if age is not None:
             r.domain_age = age
             if age <= 7:
@@ -402,8 +482,6 @@ async def analyze_url(url: str, sb_key: str = "", vt_key: str = "") -> CheckResu
                 r.flags.append(Flag("warning", "young_domain", f"Молодой домен ({age} дн.)",
                                     meta={"age": age}))
 
-        r.ip = await _resolve_dns(domain)
-        ssl_info = await _ssl_check(domain)
         if ssl_info:
             r.ssl_valid = ssl_info.get("valid")
             r.ssl_issuer = ssl_info.get("issuer")
@@ -411,7 +489,6 @@ async def analyze_url(url: str, sb_key: str = "", vt_key: str = "") -> CheckResu
             if ssl_info.get("valid") is False:
                 r.flags.append(Flag("warning", "ssl", "Проблемы с SSL-сертификатом"))
 
-        page = await _inspect_page(client, r.final_url)
         r.page = page
         r.final_url = page.get("final_url", r.final_url)
         r.redirect_chain = page.get("redirect_chain", [])
@@ -446,13 +523,15 @@ async def analyze_url(url: str, sb_key: str = "", vt_key: str = "") -> CheckResu
             elif tme.get("is_username"):
                 r.flags.append(Flag("info", "tme_user", "Ссылка на пользователя/канал"))
 
-        uh = await _urlhaus_check(client, r.final_url)
+        uh, us, sb, vt = await asyncio.gather(
+            _urlhaus_check(client, r.final_url), _urlscan_search(client, domain),
+            _safe_browsing_check(client, r.final_url, sb_key) if sb_key else _none(),
+            _virustotal_check(client, r.final_url, vt_key) if vt_key else _none())
         if uh:
             r.reputation["urlhaus"] = uh
             if uh.get("listed"):
                 r.flags.append(Flag("critical", "urlhaus", "URLhaus: в базе фишинга"))
 
-        us = await _urlscan_search(client, domain)
         if us:
             r.reputation["urlscan"] = us
             if us.get("malicious", 0) > 0:
@@ -461,14 +540,12 @@ async def analyze_url(url: str, sb_key: str = "", vt_key: str = "") -> CheckResu
                                     meta={"n": us["malicious"]}))
 
         if sb_key:
-            sb = await _safe_browsing_check(client, r.final_url, sb_key)
             if sb is not None:
                 r.reputation["safe_browsing"] = sb
                 if sb.get("matches", 0) > 0:
                     r.flags.append(Flag("critical", "gsb", "Google Safe Browsing: угроза"))
 
         if vt_key:
-            vt = await _virustotal_check(client, r.final_url, vt_key)
             if vt is not None:
                 r.reputation["virustotal"] = vt
                 mal = vt.get("malicious", 0) + vt.get("phishing", 0)
