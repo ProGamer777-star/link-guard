@@ -28,6 +28,7 @@ import aiosqlite
 import httpx
 import tldextract
 from aiogram import Bot, Dispatcher, F
+from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ChatAction, ChatMemberStatus, ChatType, ParseMode
 from aiogram.filters import Command, CommandStart
 from aiogram.types import (
@@ -125,7 +126,7 @@ def escape(s: str) -> str:
 
 
 def _norm(d: str) -> str:
-    return d.lower().lstrip("www.")
+    return d.lower().removeprefix("www.")
 
 
 def _is_official(domain: str) -> bool:
@@ -410,8 +411,8 @@ async def analyze_url(url: str, sb_key: str = "", vt_key: str = "") -> CheckResu
                 r.flags.append(Flag("warning", "young_domain", f"Молодой домен ({age} дн.)",
                                     meta={"age": age}))
 
-        r.ip = await _resolve_dns(dom)
-        ssl_info = await _ssl_check(dom)
+        r.ip = await _resolve_dns(domain)
+        ssl_info = await _ssl_check(domain)
         if ssl_info:
             r.ssl_valid = ssl_info.get("valid")
             r.ssl_issuer = ssl_info.get("issuer")
@@ -588,4 +589,124 @@ async def check_file(bot, message, vt_key: str = "") -> FileResult:
                 if mal > 0:
                     result.flags.append(("critical", "vt_file", {"n": mal}))
                 else:
-                    res
+                    result.flags.append(("ok", "vt_clean", {}))
+
+    levels = [Flag(level, code, "") for level, code, _ in result.flags]
+    result.risk_score = _calc_risk(levels)
+    result.risk_level = _risk_level(result.risk_score)
+    return result
+
+
+# ============================================================
+#  BOT
+# ============================================================
+
+dp = Dispatcher()
+
+HELP_TEXT = (
+    "<b>Link Guard</b> проверяет ссылки и файлы.\n\n"
+    "Пришлите ссылку или файл, либо используйте команду:\n"
+    "/check https://example.com — проверить ссылку\n"
+    "/help — эта справка"
+)
+
+FILE_FLAG_TEXTS = {
+    "bad_ext": "Опасное расширение файла",
+    "archive": "Архив: содержимое не проверяется",
+    "download_fail": "Не удалось скачать файл",
+    "too_big": "Файл больше 20 МБ, не скачивался",
+    "vt_file": "VirusTotal нашёл угрозы",
+    "vt_clean": "VirusTotal: угроз не найдено",
+}
+
+
+def _verdict(levels: set) -> str:
+    if "critical" in levels:
+        return "🔴 Опасно"
+    if "warning" in levels:
+        return "🟡 Осторожно"
+    return "🟢 Явных угроз не найдено"
+
+
+def format_url_result(r: CheckResult) -> str:
+    lines = [f"<b>{_verdict({f.level for f in r.flags})}</b>",
+             escape(r.domain or r.url)]
+    if r.threat_type:
+        lines.append(f"Тип угрозы: {r.threat_type}")
+    lines += [f"• {escape(f.text)}" for f in r.flags]
+    if r.final_url != r.url:
+        lines.append(f"Ведёт на: {escape(r.final_url[:500])}")
+    return "\n".join(lines)
+
+
+def format_file_result(r: FileResult) -> str:
+    lines = [f"<b>{_verdict({level for level, _, _ in r.flags})}</b>",
+             escape(r.name)]
+    lines += [f"• {FILE_FLAG_TEXTS[code]}" for _, code, _ in r.flags
+              if code in FILE_FLAG_TEXTS]
+    return "\n".join(lines)
+
+
+async def reply_with_checks(message: Message, urls: list) -> None:
+    private = message.chat.type == ChatType.PRIVATE
+    for url in urls[:5]:
+        url = url.rstrip(".,!?;:)")
+        try:
+            result = await analyze_url(url, SB_KEY, VT_KEY)
+        except Exception:
+            logger.exception("URL check failed")
+            if private:
+                await message.reply("Не удалось проверить ссылку.")
+            continue
+        # В группах отвечаем только на подозрительные ссылки
+        if private or any(f.level in ("critical", "warning") for f in result.flags):
+            await message.reply(format_url_result(result))
+
+
+@dp.message(CommandStart())
+@dp.message(Command("help"))
+async def cmd_help(message: Message) -> None:
+    await message.answer(HELP_TEXT)
+
+
+@dp.message(Command("check"))
+async def cmd_check(message: Message) -> None:
+    urls = extract_urls(message.text)
+    if not urls:
+        await message.reply("Укажите ссылку: /check https://example.com")
+        return
+    await reply_with_checks(message, urls)
+
+
+@dp.message(F.document | F.video | F.audio | F.voice | F.animation)
+async def on_file(message: Message, bot: Bot) -> None:
+    result = await check_file(bot, message, VT_KEY)
+    if (message.chat.type == ChatType.PRIVATE
+            or any(level in ("critical", "warning") for level, _, _ in result.flags)):
+        await message.reply(format_file_result(result))
+
+
+@dp.message(F.text | F.caption)
+async def on_text(message: Message) -> None:
+    urls = extract_urls(message.text or message.caption)
+    if urls:
+        await reply_with_checks(message, urls)
+    elif message.chat.type == ChatType.PRIVATE:
+        await message.answer(HELP_TEXT)
+
+
+async def main() -> None:
+    if not BOT_TOKEN:
+        raise SystemExit("BOT_TOKEN is not set")
+    bot = Bot(BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
+    await bot.delete_webhook()
+    await bot.set_my_commands([
+        BotCommand(command="start", description="Начать"),
+        BotCommand(command="check", description="Проверить ссылку"),
+        BotCommand(command="help", description="Справка"),
+    ])
+    await dp.start_polling(bot)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
