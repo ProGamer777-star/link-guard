@@ -29,6 +29,8 @@ load_dotenv()  # до импорта модулей, читающих перем
 
 import admin
 import billing
+import payment_store
+from premium_texts import COPY as PREMIUM_TEXTS
 import storage
 from checker import CheckResult, FileResult, analyze_url, check_file, escape, extract_urls
 from extras import read_qr, scam_signs
@@ -119,14 +121,19 @@ def screen(name: str, lang: str, mode: str = "chat", admin_button: bool = False,
     if name == "menu":
         rows = [[(t["btn_premium"], "premium")]] if billing.enabled() else []
         if admin_button:
-            rows.append([("🛠 Админ-панель", "admin")])
-        return "menu", t["menu"], keyboard(
-            [(t["btn_connect"], "screen:connect")],
+            rows.append([(t["btn_admin"], "admin")])
+        return "menu", f"{t['menu']}\n\n{t['credits_footer']}", keyboard(
             [(t["btn_link"], "screen:link"), (t["btn_file"], "screen:file"), (t["btn_qr"], "screen:qr")],
-            [(t["btn_history"], "history"), (t["btn_quiz"], "quiz:0:0")],
-            [(t["btn_guide"], "screen:guide"), (t["btn_help"], "screen:help")],
+            [(t["btn_connect"], "screen:connect")],
+            [(t["btn_history"], "history"), (t["btn_guide"], "screen:guide")],
+            [(t["btn_quiz"], "quiz:0:0"), (t["btn_help"], "screen:help")],
             *rows,
-            [(t["btn_lang"], "screen:lang"), (t["btn_terms"], "terms")])
+            [(t["btn_lang"], "screen:lang"), (t["btn_terms"], "terms"), (t["btn_credits"], "screen:credits")])
+    if name == "credits":
+        return "menu", f"{t['credits']}\n\n{t['credits_footer']}", keyboard(
+            [(t["btn_author"], "https://t.me/wodazu")],
+            [(t["btn_thanks"], "https://t.me/vkshu")],
+            [(t["btn_back"], "screen:menu")])
     if name == "connect":
         note = t["connect_premium"] if upsell else ""
         return "connect", t["connect"].format(bot=bot_username) + note, keyboard(
@@ -136,7 +143,8 @@ def screen(name: str, lang: str, mode: str = "chat", admin_button: bool = False,
     if name == "lang":
         return "lang", t["choose_lang"], keyboard(
             [("🇷🇺 Русский", "lang:ru"), ("🇬🇧 English", "lang:en")],
-            [("🇺🇦 Українська", "lang:uk"), ("🇪🇸 Español", "lang:es")])
+            [("🇺🇦 Українська", "lang:uk"), ("🇪🇸 Español", "lang:es")],
+            [(t["btn_back"], "screen:menu")])
     if name == "guide":
         rows = [[(title, f"guide:{i}")] for i, (title, _) in enumerate(t["guides"])]
         return "guide", t["guide"], keyboard(*rows, [(t["btn_back"], "screen:menu")])
@@ -242,15 +250,21 @@ async def on_captcha(call: CallbackQuery, lang: str) -> None:
 @dp.message.outer_middleware()
 @dp.callback_query.outer_middleware()
 async def require_captcha(handler, event, data):
-    """В личке до прохождения капчи доступна только сама капча."""
+    """Капча ограничивает личные проверки, но не условия оплаты и поддержку."""
     message = event.message if isinstance(event, CallbackQuery) else event
     user = event.from_user
+    chat = getattr(message, "chat", None)
+    if user and not user.is_bot and chat and chat.type == ChatType.PRIVATE and chat.id == user.id:
+        await storage.record_user_identity(user.id, user.username)
     verified, lang = await storage.get_user(user.id) if user else (False, None)
     data["lang"] = lang or guess_lang(user)
     if isinstance(event, Message):
         if event.successful_payment:  # оплату нельзя терять ни при каких условиях
             return await handler(event, data)
         text = event.text or ""
+        command = text.split(maxsplit=1)[0].split("@", 1)[0].lower() if text else ""
+        if chat and chat.type == ChatType.PRIVATE and command in ("/terms", "/paysupport"):
+            return await handler(event, data)
         if not verified and text.startswith("/start ref_") and text[11:].isdigit():
             referrals[user.id] = int(text[11:])
     is_answer = isinstance(event, CallbackQuery) and (event.data or "").startswith("captcha:")
@@ -398,7 +412,8 @@ async def reports(bot: Bot, message: Message, lang: str):
 @dp.message(CommandStart())
 async def cmd_start(message: Message, lang: str) -> None:
     if is_private(message):
-        admin.state.clear()
+        if message.from_user and billing.is_admin(message.from_user.id):
+            await admin.reset_state(message)
         await send_sticker(message, "hello")
         await send_screen(message, "menu", lang)
 
@@ -421,7 +436,8 @@ async def on_mode(call: CallbackQuery, lang: str) -> None:
 async def on_menu_new(call: CallbackQuery, lang: str) -> None:
     # новое сообщение, чтобы результат проверки остался в чате
     await call.answer()
-    admin.state.clear()
+    if is_private(call.message) and billing.is_admin(call.from_user.id):
+        await admin.reset_state(call.message)
     await send_screen(call.message, "menu", lang, call.from_user.id)
 
 
@@ -543,32 +559,85 @@ def format_details(r: CheckResult, lang: str) -> str:
     return "\n".join(lines)
 
 
+def premium_plan_label(lang: str, months: int) -> str:
+    t = PREMIUM_TEXTS[lang]
+    price = billing.plan_price(months)
+    label = f"{t['terms'][months]} · {price} ⭐"
+    return label if billing.plan_available(months) else f"{label} · {t['unavailable_short']}"
+
+
 async def send_premium(message: Message, user_id: int, lang: str) -> None:
-    if not billing.enabled():
+    t, pt = TEXTS[lang], PREMIUM_TEXTS[lang]
+    until = await storage.premium_until(user_id)
+    legacy = await payment_store.legacy_cancel_candidates(user_id)
+    if not billing.enabled() and not legacy:
         await send_screen(message, "menu", lang, user_id)
         return
-    t = TEXTS[lang]
-    until = await storage.premium_until(user_id)
-    rows = []
     if until > time.time():
         status = t["status_premium"].format(date=f"{datetime.fromtimestamp(until, timezone.utc):%d.%m.%Y}")
-        if await storage.last_charge(user_id):
-            rows.append([(t["btn_cancel_sub"], "cancel_sub")])
     else:
         status = t["status_free"].format(used=await storage.used_today(user_id), free=billing.FREE_DAILY)
-        link = await message.bot.create_invoice_link(
-            title="Link Guard Premium", description=t["short"], payload="premium", currency="XTR",
-            prices=[LabeledPrice(label="Premium", amount=billing.PRICE)], subscription_period=billing.PERIOD)
-        rows.append([(t["btn_buy"].format(price=f"{billing.PRICE} ⭐"), link)])
+    rows = []
+    if billing.enabled():
+        for months in billing.TERMS:
+            price = billing.plan_price(months)
+            data = f"premium_buy:{months}:{price}" if billing.plan_available(months) else "premium_unavailable"
+            rows.append([(premium_plan_label(lang, months), data)])
+    if legacy:
+        rows.append([(pt["cancel"], "cancel_sub")])
     rows += [[(t["btn_invite"], "invite")], [(t["btn_terms"], "terms"), (t["btn_back"], "screen:menu")]]
-    await show(message, lang, "premium", t["premium"].format(free=billing.FREE_DAILY, status=status),
-               keyboard(*rows))
+    caption = t["premium"].format(free=billing.FREE_DAILY, status=status)
+    caption += "\n\n" + (pt["note"] if billing.enabled() else pt["free"])
+    if legacy:
+        caption += "\n\n" + pt["terms_legacy"]
+    if billing.enabled() and not all(billing.plan_available(m) for m in billing.TERMS):
+        caption += "\n\n" + pt["unavailable"].format(limit=billing.MAX_INVOICE_STARS)
+    await show(message, lang, "premium", caption, keyboard(*rows))
 
 
 @dp.callback_query(F.data == "premium")
 async def on_premium(call: CallbackQuery, lang: str) -> None:
     await call.answer()
     await send_premium(call.message, call.from_user.id, lang)
+
+
+@dp.callback_query(F.data == "premium_unavailable")
+async def on_premium_unavailable(call: CallbackQuery, lang: str) -> None:
+    await call.answer(PREMIUM_TEXTS[lang]["unavailable"].format(limit=billing.MAX_INVOICE_STARS), show_alert=True)
+
+
+@dp.callback_query(F.data.startswith("premium_buy:"))
+async def on_premium_buy(call: CallbackQuery, lang: str) -> None:
+    pt = PREMIUM_TEXTS[lang]
+    if not call.message or not is_private(call.message) or call.message.chat.id != call.from_user.id:
+        await call.answer(pt["private"], show_alert=True)
+        return
+    try:
+        _, months_s, price_s = call.data.split(":")
+        months, price = int(months_s), int(price_s)
+    except (ValueError, TypeError):
+        await call.answer(pt["changed"], show_alert=True)
+        return
+    if not billing.plan_available(months) or price != billing.plan_price(months):
+        await call.answer(pt["changed"], show_alert=True)
+        return
+    user_id = call.from_user.id
+    try:
+        storage.premium_expiry(max(time.time(), await storage.premium_until(user_id)), months, "months")
+    except ValueError:
+        await call.answer(pt["changed"], show_alert=True)
+        return
+    await call.answer()
+    payload = await payment_store.create_invoice(user_id, months, price)
+    term = pt["terms"][months]
+    try:
+        await call.message.answer_invoice(
+            title="Link Guard Premium", description=pt["description"].format(term=term),
+            payload=payload, currency="XTR", provider_token="", start_parameter="premium",
+            prices=[LabeledPrice(label=f"Premium · {term}", amount=price)])
+    except TelegramAPIError:
+        logger.exception("Could not create prepaid Premium invoice")
+        await call.message.answer(pt["changed"])
 
 
 @dp.callback_query(F.data == "invite")
@@ -592,8 +661,18 @@ async def reward_referrer(bot: Bot, new_user: int) -> None:
 
 
 def terms_text(lang: str) -> str:
-    t = TEXTS[lang]
-    return t["terms"].format(price=billing.PRICE, support=escape(billing.SUPPORT or t["support_default"]))
+    t, pt = TEXTS[lang], PREMIUM_TEXTS[lang]
+    # Localized general safety, privacy and support clauses are unchanged except username disclosure.
+    general_terms = t["terms"].format(support=escape(billing.SUPPORT or t["support_default"]))
+    lines = [pt["terms_title"], "", "• " + pt["terms_intro"]]
+    if billing.enabled():
+        lines.extend(premium_plan_label(lang, months) for months in billing.TERMS)
+        if not all(billing.plan_available(m) for m in billing.TERMS):
+            lines.append(pt["unavailable"].format(limit=billing.MAX_INVOICE_STARS))
+    else:
+        lines.append(pt["free"])
+    lines += ["• " + pt["terms_legacy"], general_terms]
+    return "\n".join(lines)
 
 
 @dp.callback_query(F.data == "terms")
@@ -620,19 +699,58 @@ async def on_details(call: CallbackQuery, lang: str) -> None:
 
 @dp.pre_checkout_query()
 async def on_pre_checkout(query: PreCheckoutQuery) -> None:
-    ok = (billing.enabled() and query.invoice_payload == "premium"
-          and query.currency == "XTR" and query.total_amount == billing.PRICE)
-    await query.answer(ok=ok, error_message=None if ok else "The price has changed, open Premium again.")
+    user_id = query.from_user.id
+    verified, lang = await storage.get_user(user_id)
+    lang = lang if lang in PREMIUM_TEXTS else guess_lang(query.from_user)
+    ok = False
+    if query.currency == "XTR":
+        if query.invoice_payload == "premium":
+            ok = await payment_store.approve_legacy(user_id, query.total_amount, billing.legacy_price())
+        elif verified:
+            quote = await payment_store.invoice(query.invoice_payload, unpaid_only=True)
+            if quote and quote[0] == user_id and quote[2] == query.total_amount:
+                months = quote[1]
+                ok = billing.plan_available(months) and billing.plan_price(months) == quote[2]
+                if ok:
+                    try:
+                        storage.premium_expiry(max(time.time(), await storage.premium_until(user_id)), months, "months")
+                    except ValueError:
+                        ok = False
+    await query.answer(ok=ok, error_message=None if ok else PREMIUM_TEXTS[lang]["changed"])
 
 
 @dp.message(F.successful_payment)
 async def on_payment(message: Message, lang: str) -> None:
     payment, user_id = message.successful_payment, message.from_user.id
-    if not await storage.add_payment(payment.telegram_payment_charge_id, user_id, payment.total_amount):
+    charge = payment.telegram_payment_charge_id
+    until = None
+    try:
+        if payment.currency == "XTR":
+            if payment.invoice_payload == "premium":
+                expires = payment.subscription_expiration_date or time.time() + billing.PERIOD
+                try:
+                    datetime.fromtimestamp(expires, timezone.utc)
+                except (OverflowError, OSError, TypeError, ValueError):
+                    pass
+                else:
+                    until = await payment_store.accept_legacy(
+                        user_id, payment.total_amount, charge, expires, bool(payment.is_first_recurring), billing.legacy_price())
+            elif not (payment.is_recurring or payment.is_first_recurring or payment.subscription_expiration_date):
+                until = await payment_store.accept_prepaid(
+                    payment.invoice_payload, user_id, payment.total_amount, charge)
+    except ValueError:
+        # An expiry can become unrepresentable between a valid pre-checkout and receipt
+        # if a manual grant was applied concurrently. Reconcile this receipt explicitly.
+        logger.exception("Could not apply the paid Premium duration")
+    if until is None:
+        if await payment_store.already_applied(charge, user_id, payment.total_amount):
+            return
+        await payment_store.record_unverified(charge, user_id, payment.currency, payment.total_amount, payment.invoice_payload)
+        logger.error("Received unverified Premium payment for user %s; receipt retained for review", user_id)
+        pt = PREMIUM_TEXTS[lang]
+        support = escape(billing.SUPPORT or TEXTS[lang]["support_default"])
+        await message.answer(pt["invalid_payment"].format(support=support))
         return
-    until = payment.subscription_expiration_date or time.time() + billing.PERIOD
-    until = max(until, await storage.premium_until(user_id))  # бонусные дни не сгорают
-    await storage.save_user(user_id, "premium_until", until)
     date = f"{datetime.fromtimestamp(until, timezone.utc):%d.%m.%Y}"
     await send_sticker(message, "safe")
     await message.answer(TEXTS[lang]["paid"].format(date=date),
@@ -641,15 +759,25 @@ async def on_payment(message: Message, lang: str) -> None:
 
 @dp.callback_query(F.data == "cancel_sub")
 async def on_cancel_sub(call: CallbackQuery, lang: str) -> None:
-    charge_id = await storage.last_charge(call.from_user.id)
-    try:
-        await call.bot.edit_user_star_subscription(
-            user_id=call.from_user.id, telegram_payment_charge_id=charge_id, is_canceled=True)
-    except TelegramAPIError:
-        logger.exception("Could not cancel a subscription")
-        await call.answer(TEXTS[lang]["error"], show_alert=True)
+    candidates = await payment_store.legacy_cancel_candidates(call.from_user.id)
+    pt = PREMIUM_TEXTS[lang]
+    if not candidates:
+        await call.answer(pt["no_cancel"], show_alert=True)
         return
-    await call.answer(TEXTS[lang]["sub_canceled"], show_alert=True)
+    canceled = 0
+    for charge_id in candidates:
+        try:
+            ok = await call.bot.edit_user_star_subscription(
+                user_id=call.from_user.id, telegram_payment_charge_id=charge_id, is_canceled=True)
+        except TelegramAPIError:
+            logger.info("Legacy subscription cancellation was not confirmed")
+            continue
+        if ok:
+            await payment_store.mark_legacy_canceled(charge_id)
+            canceled += 1
+    text = (TEXTS[lang]["sub_canceled"] if canceled == len(candidates) else
+            pt["cancel_partial"] if canceled else pt["cancel_failed"])
+    await call.answer(text, show_alert=True)
 
 
 @dp.errors()
@@ -781,7 +909,15 @@ async def setup_profile(bot: Bot) -> None:
     try:
         for lang, t in TEXTS.items():
             code = None if lang == "en" else lang  # английский — для всех остальных языков
-            await bot.set_my_commands([BotCommand(command="start", description="▶️ Start")], language_code=code)
+            labels = {
+                "ru": ("Открыть меню", "Условия Premium", "Поддержка по оплате"),
+                "en": ("Open menu", "Premium terms", "Payment support"),
+                "uk": ("Відкрити меню", "Умови Premium", "Підтримка щодо оплати"),
+                "es": ("Abrir menú", "Condiciones Premium", "Soporte de pagos"),
+            }[lang]
+            await bot.set_my_commands([BotCommand(command=cmd, description=label)
+                                       for cmd, label in zip(("start", "terms", "paysupport"), labels)],
+                                      language_code=code)
             await bot.set_my_description(t["description"], language_code=code)
             await bot.set_my_short_description(t["short"], language_code=code)
         if not (await bot.get_user_profile_photos(bot.id, limit=1)).total_count:
@@ -795,6 +931,7 @@ async def main() -> None:
     if not BOT_TOKEN:
         raise SystemExit("BOT_TOKEN is not set")
     await storage.init()
+    await payment_store.init()
     bot = Bot(BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
     await bot.delete_webhook()
     me = await bot.get_me()
