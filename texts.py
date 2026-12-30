@@ -30,6 +30,44 @@ TEXTS = {
         "threat": "Тип угрозы",
         "leads_to": "Ведёт на",
         "check_failed": "Не удалось проверить ссылку.",
+        "btn_connect": "🔌 Подключить к моим чатам",
+        "btn_group": "➕ Добавить в группу",
+        "btn_mode_chat": "🔔 Предупреждать: прямо в чате",
+        "btn_mode_me": "🔕 Предупреждать: только меня",
+        "connect": "🔌 <b>Защита ваших чатов</b>\n\n"
+                   "<b>Личные чаты</b>\n1. Настройки Telegram → Chat Automation "
+                   "(Автоматизация чатов)\n2. Добавьте @{bot} и выберите чаты\n"
+                   "3. Чтобы я писал в чат, разрешите отвечать на сообщения\n\n"
+                   "<b>Группы</b>\nНажмите «Добавить в группу».\n\n"
+                   "Я пишу только о подозрительном. «Прямо в чате» — сообщение уйдёт "
+                   "от вашего имени, собеседник его увидит. Переключить можно кнопкой ниже.",
+        "connected": "✅ Бот подключён к вашим чатам. Напишу, если пришлют что-то подозрительное. "
+                     "Где предупреждать, настраивается в меню «Подключить к моим чатам».",
+        "disconnected": "Бот отключён от ваших чатов.",
+        "from_chat": "⚠️ Сообщение из чата с <b>{name}</b>",
+        "why": {
+            "punycode": "Адрес содержит спецсимволы, которыми подделывают известные сайты.",
+            "mixed_script": "Русские буквы смешаны с латинскими, чтобы адрес выглядел как настоящий.",
+            "brand": "В адресе название известного сервиса, но это не его официальный сайт.",
+            "tld": "Такие доменные зоны дешёвые, их часто берут мошенники.",
+            "ip": "Вместо названия сайта голые цифры, обычные сервисы так не делают.",
+            "subdomain": "Длинный адрес может прятать настоящий домен.",
+            "fresh_domain": "Фишинговые сайты обычно живут несколько дней.",
+            "young_domain": "Сайт появился недавно и ещё не заслужил доверия.",
+            "ssl": "Соединению с сайтом нельзя доверять.",
+            "form_password": "Сомнительный сайт просит пароль: его могут украсть.",
+            "form_code": "Сомнительный сайт просит код: так угоняют аккаунты.",
+            "qr": "Сканирование QR может дать доступ к вашему аккаунту.",
+            "mentions_telegram": "Посторонний сайт прикрывается именем Telegram.",
+            "redirect_cross": "Ссылка ведёт не туда, куда выглядит.",
+            "urlhaus": "Адрес есть в базе вредоносных ссылок.",
+            "urlscan": "Другие проверки уже находили здесь угрозы.",
+            "gsb": "Google считает этот адрес опасным.",
+            "vt": "Антивирусы считают этот адрес опасным.",
+            "bad_ext": "Такой файл запускает программу и может заразить устройство.",
+            "archive": "Внутри архива может быть что угодно, я его не открываю.",
+            "vt_file": "Антивирусы распознали вредоносный код.",
+        },
         "threats": {},
         "url_flags": {},
         "file_flags": {
@@ -70,6 +108,44 @@ TEXTS = {
         "threat": "Threat type",
         "leads_to": "Leads to",
         "check_failed": "Could not check the link.",
+        "btn_connect": "🔌 Connect to my chats",
+        "btn_group": "➕ Add to a group",
+        "btn_mode_chat": "🔔 Warn: right in the chat",
+        "btn_mode_me": "🔕 Warn: only me",
+        "connect": "🔌 <b>Protect your chats</b>\n\n"
+                   "<b>Private chats</b>\n1. Telegram Settings → Chat Automation\n"
+                   "2. Add @{bot} and pick the chats\n"
+                   "3. To let me write in the chat, allow replying to messages\n\n"
+                   "<b>Groups</b>\nTap “Add to a group”.\n\n"
+                   "I only speak up about suspicious things. “Right in the chat” sends the "
+                   "warning in your name, so the other person sees it. Switch it below.",
+        "connected": "✅ The bot is connected to your chats. I will warn about suspicious content. "
+                     "Choose where in “Connect to my chats”.",
+        "disconnected": "The bot was disconnected from your chats.",
+        "from_chat": "⚠️ A message in the chat with <b>{name}</b>",
+        "why": {
+            "punycode": "The address uses special characters that imitate well-known sites.",
+            "mixed_script": "Cyrillic and Latin letters are mixed to mimic a real address.",
+            "brand": "The address names a known service but is not its official site.",
+            "tld": "These domain zones are cheap and popular with scammers.",
+            "ip": "Bare numbers instead of a site name, which normal services avoid.",
+            "subdomain": "A long address can hide the real domain.",
+            "fresh_domain": "Phishing sites usually live only a few days.",
+            "young_domain": "The site is new and has no reputation yet.",
+            "ssl": "The connection to this site cannot be trusted.",
+            "form_password": "A doubtful site asks for a password, which can be stolen.",
+            "form_code": "A doubtful site asks for a code, which is how accounts get hijacked.",
+            "qr": "Scanning the QR code may give access to your account.",
+            "mentions_telegram": "An unrelated site hides behind the Telegram name.",
+            "redirect_cross": "The link does not lead where it appears to.",
+            "urlhaus": "The address is in a malicious link database.",
+            "urlscan": "Earlier scans already found threats here.",
+            "gsb": "Google considers this address dangerous.",
+            "vt": "Antivirus engines consider this address dangerous.",
+            "bad_ext": "This kind of file runs a program and can infect your device.",
+            "archive": "An archive can contain anything, and I do not open it.",
+            "vt_file": "Antivirus engines detected malicious code.",
+        },
         "threats": {
             "кража Telegram-аккаунта": "Telegram account theft",
             "фишинг / вредоносная ссылка": "phishing / malicious link",
