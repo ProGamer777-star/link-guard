@@ -18,6 +18,7 @@ import socket
 import ssl
 import time
 from collections import defaultdict, deque
+from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -30,14 +31,19 @@ import tldextract
 from aiogram import Bot, Dispatcher, F
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ChatAction, ChatMemberStatus, ChatType, ParseMode
-from aiogram.filters import Command, CommandStart
+from aiogram.exceptions import TelegramBadRequest
+from aiogram.filters import CommandStart
 from aiogram.types import (
-    BotCommand, CallbackQuery, ChatMemberUpdated,
+    BotCommand, BufferedInputFile, CallbackQuery, ChatMemberUpdated, FSInputFile,
+    InputMediaPhoto,
     InlineKeyboardButton, InlineKeyboardMarkup,
     InlineQuery, InlineQueryResultArticle,
     InputTextMessageContent, Message,
 )
 from dotenv import load_dotenv
+from PIL import Image, ImageDraw, ImageFont
+
+from texts import TEXTS
 
 # ==== CONFIG ====
 
@@ -601,110 +607,294 @@ async def check_file(bot, message, vt_key: str = "") -> FileResult:
 #  BOT
 # ============================================================
 
+ASSETS = Path(__file__).parent / "assets"
+# С Railway Volume настройки пользователей переживают редеплой
+DB_PATH = Path(os.getenv("RAILWAY_VOLUME_MOUNT_PATH") or ".") / "linkguard.db"
+CAPTCHA_ALPHABET = "ACDEFHJKMNPRTUVWXY34679"
+CAPTCHA_TRIES = 3
+CAPTCHA_BLOCK = 60  # секунд
+
 dp = Dispatcher()
+captchas: dict = {}   # user_id -> {"code": str, "fails": int, "blocked_until": float}
+file_ids: dict = {}   # имя картинки -> file_id в Telegram
 
-HELP_TEXT = (
-    "<b>Link Guard</b> проверяет ссылки и файлы.\n\n"
-    "Пришлите ссылку или файл, либо используйте команду:\n"
-    "/check https://example.com — проверить ссылку\n"
-    "/help — эта справка"
-)
 
-FILE_FLAG_TEXTS = {
-    "bad_ext": "Опасное расширение файла",
-    "archive": "Архив: содержимое не проверяется",
-    "download_fail": "Не удалось скачать файл",
-    "too_big": "Файл больше 20 МБ, не скачивался",
-    "vt_file": "VirusTotal нашёл угрозы",
-    "vt_clean": "VirusTotal: угроз не найдено",
-}
+# ---------- настройки пользователей ----------
 
+async def db_init() -> None:
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("CREATE TABLE IF NOT EXISTS users "
+                         "(id INTEGER PRIMARY KEY, verified INTEGER NOT NULL DEFAULT 0, lang TEXT)")
+        await db.commit()
+
+
+async def get_user(user_id: int) -> tuple:
+    async with aiosqlite.connect(DB_PATH) as db:
+        async with db.execute("SELECT verified, lang FROM users WHERE id = ?", (user_id,)) as cur:
+            row = await cur.fetchone()
+    return (bool(row[0]), row[1]) if row else (False, None)
+
+
+async def save_user(user_id: int, column: str, value) -> None:
+    assert column in ("verified", "lang")
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute(f"INSERT INTO users (id, {column}) VALUES (?, ?) "
+                         f"ON CONFLICT(id) DO UPDATE SET {column} = excluded.{column}",
+                         (user_id, value))
+        await db.commit()
+
+
+# ---------- клавиатуры и экраны ----------
+
+def keyboard(*rows) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=text, callback_data=data) for text, data in row]
+        for row in rows
+    ])
+
+
+def menu_kb(lang: str) -> InlineKeyboardMarkup:
+    t = TEXTS[lang]
+    return keyboard([(t["btn_link"], "screen:link"), (t["btn_file"], "screen:file")],
+                    [(t["btn_help"], "screen:help"), (t["btn_lang"], "screen:lang")])
+
+
+def screen(name: str, lang: str) -> tuple:
+    """(картинка, подпись, кнопки) для экрана."""
+    t = TEXTS[lang]
+    if name == "menu":
+        return "menu", t["menu"], menu_kb(lang)
+    if name == "lang":
+        return "lang", t["choose_lang"], keyboard(
+            [("🇷🇺 Русский", "lang:ru"), ("🇬🇧 English", "lang:en")])
+    return name, t[name], keyboard([(t["btn_back"], "screen:menu")])
+
+
+async def send_picture(message: Message, name: str, caption: str, markup=None) -> None:
+    photo = file_ids.get(name) or FSInputFile(ASSETS / f"{name}.jpg")
+    sent = await message.answer_photo(photo, caption=caption, reply_markup=markup)
+    if sent.photo:
+        file_ids[name] = sent.photo[-1].file_id
+
+
+async def send_screen(message: Message, name: str, lang: str) -> None:
+    await send_picture(message, *screen(name, lang))
+
+
+async def edit_screen(message: Message, name: str, lang: str) -> None:
+    picture, caption, markup = screen(name, lang)
+    photo = file_ids.get(picture) or FSInputFile(ASSETS / f"{picture}.jpg")
+    try:
+        edited = await message.edit_media(
+            InputMediaPhoto(media=photo, caption=caption, parse_mode=ParseMode.HTML),
+            reply_markup=markup)
+    except (TelegramBadRequest, AttributeError):  # старое сообщение или тот же экран
+        await send_picture(message, picture, caption, markup)
+        return
+    if getattr(edited, "photo", None):
+        file_ids[picture] = edited.photo[-1].file_id
+
+
+# ---------- капча ----------
+
+def captcha_image(code: str) -> bytes:
+    rnd = random.SystemRandom()
+    img = Image.new("RGB", (640, 320), (17, 24, 42))
+    draw = ImageDraw.Draw(img)
+
+    def color():
+        return tuple(rnd.randint(90, 255) for _ in range(3))
+
+    for _ in range(900):
+        x, y = rnd.randrange(640), rnd.randrange(320)
+        draw.ellipse((x, y, x + 3, y + 3), fill=color())
+    font = ImageFont.load_default(size=110)
+    for i, char in enumerate(code):
+        glyph = Image.new("RGBA", (150, 150))
+        ImageDraw.Draw(glyph).text((75, 75), char, font=font, fill=color(), anchor="mm")
+        glyph = glyph.rotate(rnd.randint(-28, 28), resample=Image.BICUBIC)
+        img.paste(glyph, (20 + i * 112 + rnd.randint(-8, 8), rnd.randint(55, 115)), glyph)
+    for _ in range(7):
+        draw.line([(rnd.randrange(640), rnd.randrange(320)) for _ in range(2)],
+                  fill=color(), width=3)
+    buf = io.BytesIO()
+    img.save(buf, "PNG")
+    return buf.getvalue()
+
+
+async def send_captcha(message: Message, user_id: int, note: str = "") -> None:
+    state = captchas.setdefault(user_id, {"code": "", "fails": 0, "blocked_until": 0})
+    if time.time() < state["blocked_until"]:
+        await message.answer(TEXTS["ru"]["blocked"] + "\n" + TEXTS["en"]["blocked"])
+        return
+    codes = set()
+    while len(codes) < 6:
+        codes.add("".join(secrets.choice(CAPTCHA_ALPHABET) for _ in range(5)))
+    options = list(codes)
+    random.SystemRandom().shuffle(options)
+    state["code"] = secrets.choice(options)
+    caption = f"{TEXTS['ru']['captcha']}\n{TEXTS['en']['captcha']}"
+    await message.answer_photo(
+        BufferedInputFile(captcha_image(state["code"]), "captcha.png"),
+        caption=f"{note}\n\n{caption}" if note else caption,
+        reply_markup=keyboard(*[[(c, f"captcha:{c}") for c in options[i:i + 3]]
+                                for i in (0, 3)]))
+
+
+@dp.callback_query(F.data.startswith("captcha:"))
+async def on_captcha(call: CallbackQuery) -> None:
+    await call.answer()
+    user_id = call.from_user.id
+    verified, lang = await get_user(user_id)
+    if verified:
+        return
+    state = captchas.get(user_id)
+    answer = call.data.split(":", 1)[1]
+    with suppress(TelegramBadRequest):
+        await call.message.delete()
+    if state and state["code"] and answer == state["code"]:
+        captchas.pop(user_id)
+        await save_user(user_id, "verified", 1)
+        await send_screen(call.message, "lang" if not lang else "menu", lang or "ru")
+        return
+    note = ""
+    if state:
+        state["code"] = ""
+        state["fails"] += 1
+        if state["fails"] >= CAPTCHA_TRIES:
+            state.update(fails=0, blocked_until=time.time() + CAPTCHA_BLOCK)
+        note = f"{TEXTS['ru']['wrong']} / {TEXTS['en']['wrong']}"
+    await send_captcha(call.message, user_id, note)
+
+
+@dp.message.outer_middleware()
+@dp.callback_query.outer_middleware()
+async def require_captcha(handler, event, data):
+    """В личке до прохождения капчи доступна только сама капча."""
+    message = event.message if isinstance(event, CallbackQuery) else event
+    user = event.from_user
+    private = message.chat.type == ChatType.PRIVATE
+    verified, lang = await get_user(user.id) if user else (False, None)
+    data["lang"] = lang or "ru"
+    is_answer = isinstance(event, CallbackQuery) and (event.data or "").startswith("captcha:")
+    if private and not verified and not is_answer:
+        if isinstance(event, CallbackQuery):
+            await event.answer()
+        await send_captcha(message, user.id)
+        return None
+    return await handler(event, data)
+
+
+# ---------- проверки ----------
 
 def _verdict(levels: set) -> str:
+    """Имя картинки и ключ текста вердикта."""
     if "critical" in levels:
-        return "🔴 Опасно"
+        return "danger"
     if "warning" in levels:
-        return "🟡 Осторожно"
-    return "🟢 Явных угроз не найдено"
+        return "warning"
+    return "safe"
 
 
-def format_url_result(r: CheckResult) -> str:
-    lines = [f"<b>{_verdict({f.level for f in r.flags})}</b>",
-             escape(r.domain or r.url)]
+def format_url_result(r: CheckResult, lang: str) -> str:
+    t = TEXTS[lang]
+    lines = [f"<b>{t[_verdict({f.level for f in r.flags})]}</b>",
+             f"<code>{escape(r.domain[:100] or r.url[:100])}</code>"]
     if r.threat_type:
-        lines.append(f"Тип угрозы: {r.threat_type}")
-    lines += [f"• {escape(f.text)}" for f in r.flags]
+        lines.append(f"{t['threat']}: {t['threats'].get(r.threat_type, r.threat_type)}")
+    for flag in r.flags:
+        lines.append("• " + escape(t["url_flags"].get(flag.code, flag.text).format(**flag.meta)))
     if r.final_url != r.url:
-        lines.append(f"Ведёт на: {escape(r.final_url[:500])}")
+        lines.append(f"{t['leads_to']}: {escape(r.final_url[:200])}")
     return "\n".join(lines)
 
 
-def format_file_result(r: FileResult) -> str:
-    lines = [f"<b>{_verdict({level for level, _, _ in r.flags})}</b>",
-             escape(r.name)]
-    lines += [f"• {FILE_FLAG_TEXTS[code]}" for _, code, _ in r.flags
-              if code in FILE_FLAG_TEXTS]
+def format_file_result(r: FileResult, lang: str) -> str:
+    t = TEXTS[lang]
+    lines = [f"<b>{t[_verdict({level for level, _, _ in r.flags})]}</b>",
+             f"<code>{escape(r.name[:100])}</code>"]
+    lines += [f"• {t['file_flags'][code]}" for _, code, _ in r.flags
+              if code in t["file_flags"]]
     return "\n".join(lines)
 
 
-async def reply_with_checks(message: Message, urls: list) -> None:
+async def send_result(message: Message, verdict: str, text: str, lang: str) -> None:
+    markup = None
+    if message.chat.type == ChatType.PRIVATE:
+        markup = keyboard([(TEXTS[lang]["btn_menu"], "menu_new")])
+    await send_picture(message, verdict, text, markup)
+
+
+@dp.message(CommandStart())
+async def cmd_start(message: Message, lang: str) -> None:
+    if message.chat.type == ChatType.PRIVATE:
+        await send_screen(message, "menu", lang)
+
+
+@dp.callback_query(F.data.startswith("screen:"))
+async def on_screen(call: CallbackQuery, lang: str) -> None:
+    await call.answer()
+    await edit_screen(call.message, call.data.split(":", 1)[1], lang)
+
+
+@dp.callback_query(F.data == "menu_new")
+async def on_menu_new(call: CallbackQuery, lang: str) -> None:
+    # новое сообщение, чтобы результат проверки остался в чате
+    await call.answer()
+    await send_screen(call.message, "menu", lang)
+
+
+@dp.callback_query(F.data.startswith("lang:"))
+async def on_lang(call: CallbackQuery) -> None:
+    lang = "en" if call.data == "lang:en" else "ru"
+    await save_user(call.from_user.id, "lang", lang)
+    await call.answer(TEXTS[lang]["lang_saved"])
+    await edit_screen(call.message, "menu", lang)
+
+
+@dp.message(F.document | F.video | F.audio | F.voice | F.animation)
+async def on_file(message: Message, bot: Bot, lang: str) -> None:
     private = message.chat.type == ChatType.PRIVATE
+    if private:
+        await bot.send_chat_action(message.chat.id, ChatAction.TYPING)
+    result = await check_file(bot, message, VT_KEY)
+    verdict = _verdict({level for level, _, _ in result.flags})
+    if private or verdict != "safe":
+        await send_result(message, verdict, format_file_result(result, lang), lang)
+
+
+@dp.message()
+async def on_message(message: Message, bot: Bot, lang: str) -> None:
+    private = message.chat.type == ChatType.PRIVATE
+    urls = extract_urls(message.text or message.caption)
+    if not urls:
+        if private:
+            await send_screen(message, "menu", lang)
+        return
     for url in urls[:5]:
         url = url.rstrip(".,!?;:)")
         try:
+            if private:
+                await bot.send_chat_action(message.chat.id, ChatAction.TYPING)
             result = await analyze_url(url, SB_KEY, VT_KEY)
         except Exception:
             logger.exception("URL check failed")
             if private:
-                await message.reply("Не удалось проверить ссылку.")
+                await message.reply(TEXTS[lang]["check_failed"])
             continue
+        verdict = _verdict({f.level for f in result.flags})
         # В группах отвечаем только на подозрительные ссылки
-        if private or any(f.level in ("critical", "warning") for f in result.flags):
-            await message.reply(format_url_result(result))
-
-
-@dp.message(CommandStart())
-@dp.message(Command("help"))
-async def cmd_help(message: Message) -> None:
-    await message.answer(HELP_TEXT)
-
-
-@dp.message(Command("check"))
-async def cmd_check(message: Message) -> None:
-    urls = extract_urls(message.text)
-    if not urls:
-        await message.reply("Укажите ссылку: /check https://example.com")
-        return
-    await reply_with_checks(message, urls)
-
-
-@dp.message(F.document | F.video | F.audio | F.voice | F.animation)
-async def on_file(message: Message, bot: Bot) -> None:
-    result = await check_file(bot, message, VT_KEY)
-    if (message.chat.type == ChatType.PRIVATE
-            or any(level in ("critical", "warning") for level, _, _ in result.flags)):
-        await message.reply(format_file_result(result))
-
-
-@dp.message(F.text | F.caption)
-async def on_text(message: Message) -> None:
-    urls = extract_urls(message.text or message.caption)
-    if urls:
-        await reply_with_checks(message, urls)
-    elif message.chat.type == ChatType.PRIVATE:
-        await message.answer(HELP_TEXT)
+        if private or verdict != "safe":
+            await send_result(message, verdict, format_url_result(result, lang), lang)
 
 
 async def main() -> None:
     if not BOT_TOKEN:
         raise SystemExit("BOT_TOKEN is not set")
+    await db_init()
     bot = Bot(BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
     await bot.delete_webhook()
-    await bot.set_my_commands([
-        BotCommand(command="start", description="Начать"),
-        BotCommand(command="check", description="Проверить ссылку"),
-        BotCommand(command="help", description="Справка"),
-    ])
+    await bot.set_my_commands([BotCommand(command="start", description="Start / Начать")])
     await dp.start_polling(bot)
 
 
