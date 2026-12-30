@@ -14,6 +14,7 @@ BANNERS = {
     "file": ((167, 139, 250), "file", "FILE SCAN"),
     "help": ((45, 212, 191), "question", "HOW IT WORKS"),
     "lang": ((129, 140, 248), "globe", "LANGUAGE"),
+    "connect": ((244, 114, 182), "link", "PROTECT CHATS"),
     "safe": ((52, 211, 153), "check", "SAFE"),
     "warning": ((251, 191, 36), "bang", "CAUTION"),
     "danger": ((248, 81, 73), "cross", "DANGER"),
@@ -92,6 +93,28 @@ def banner(accent, kind, title):
     return base.resize((W, H), Image.LANCZOS)
 
 
+def avatar(accent=(56, 139, 253)):
+    """Квадрат под круглую обрезку Telegram: щит крупно, без текста."""
+    size = 640 * S
+    base = Image.new("RGB", (size, size), (13, 17, 30))
+    glow = Image.new("L", base.size, 0)
+    ImageDraw.Draw(glow).ellipse(p(80, 80, 560, 560), fill=170)
+    glow = glow.filter(ImageFilter.GaussianBlur(80 * S))
+    base.paste(Image.new("RGB", base.size, accent), (0, 0), glow)
+    d = ImageDraw.Draw(base)
+    shield = [(320, 90), (510, 162), (496, 358), (433, 468), (320, 548),
+              (207, 468), (144, 358), (130, 162)]
+    d.polygon([(x * S, y * S) for x, y in shield], fill=(17, 24, 42))
+    d.line([(x * S, y * S) for x, y in shield + shield[:2]], fill=WHITE,
+           width=18 * S, joint="curve")
+    d.line([(x * S, y * S) for x, y in ((235, 305), (296, 366), (412, 240))],
+           fill=(52, 211, 153), width=44 * S, joint="curve")
+    for x, y in ((235, 305), (412, 240)):
+        d.ellipse(p(x - 22, y - 22, x + 22, y + 22), fill=(52, 211, 153))
+    return base.resize((640, 640), Image.LANCZOS)
+
+
 OUT.mkdir(exist_ok=True)
+avatar().save(OUT / "avatar.jpg", quality=95)
 for name, spec in BANNERS.items():
     banner(*spec).save(OUT / f"{name}.jpg", quality=90)
