@@ -1,10 +1,12 @@
-# AntiScam · Terms of use · 2026-12-31.1
+# AntiScam · Terms of use · 2026-12-31.2
 
 Platform references (not a substitute for these bot terms): [Telegram Bot Platform developer terms](https://telegram.org/tos/bot-developers) and [Telegram Stars for digital goods](https://core.telegram.org/bots/payments-stars).
 
 ## ru
 ### Пользовательское соглашение
 AntiScam — независимый сервис в Telegram. Он ищет признаки мошенничества в ссылках, текстах, файлах и QR-кодах. Оценка может ошибаться: даже результат без предупреждений не доказывает безопасность. Бот не заменяет антивирус, банк или поддержку Telegram. Не переводите деньги и не открывайте файл только на основании его ответа.
+
+Mini App использует тот же аккаунт Telegram и общие лимиты. Доступ к проверкам и покупкам требует принятия актуальных документов и подтверждения пользователя в боте.
 
 При первом использовании прочитайте оба документа. Кнопкой принятия вы соглашаетесь с условиями и подтверждаете ознакомление с политикой конфиденциальности. Вы можете отказаться: проверки и покупки останутся закрыты. Для новой редакции бот попросит подтверждение снова. Новости и публичные отзывы включаются отдельно.
 
@@ -21,6 +23,8 @@ AntiScam — независимый сервис в Telegram. Он ищет пр
 ### Terms of use
 AntiScam is an independent service on Telegram. It looks for signs of scams in links, messages, files and QR codes. It can be wrong: a result with no warnings is not proof of safety. The bot is not a substitute for antivirus software, your bank or Telegram support. Do not send money or open a file based on its verdict alone.
 
+The Mini App uses the same Telegram account and shared limits. Checks and purchases require acceptance of the current documents and verification in the bot.
+
 Read both documents before using the service. Accepting means you agree to these terms and acknowledge the privacy policy. You may decline; checks and purchases will stay unavailable. A new version requires a new acknowledgment. News and public reviews are separate choices.
 
 Only submit material you have the right to share. Remove passwords, login codes, card details and private keys. Do not use the bot for surveillance, spam, flooding or referral fraud. It may show a CAPTCHA, slow requests or temporarily limit access to protect the service.
@@ -36,6 +40,8 @@ If Stars were charged but access is missing, or you wish to request a refund, co
 ### Умови користування
 AntiScam — незалежний сервіс у Telegram. Він шукає ознаки шахрайства в посиланнях, повідомленнях, файлах і QR-кодах. Оцінка може бути помилковою: відсутність попереджень не доводить безпечність. Бот не замінює антивірус, банк чи підтримку Telegram. Не переказуйте гроші й не відкривайте файл лише на підставі його відповіді.
 
+Mini App використовує той самий акаунт Telegram і спільні ліміти. Перевірки та покупки потребують прийняття актуальних документів і підтвердження користувача в боті.
+
 Перед першим використанням прочитайте обидва документи. Натискаючи кнопку прийняття, ви погоджуєтесь з умовами та підтверджуєте ознайомлення з політикою конфіденційності. Ви можете відмовитися: перевірки й покупки залишаться недоступними. Нову редакцію потрібно підтвердити окремо. Новини й публічні відгуки — окремий вибір.
 
 Надсилайте лише те, що маєте право передавати. Вилучіть паролі, коди входу, дані карток і приватні ключі. Не використовуйте бот для стеження, спаму, перевантаження чи фіктивних запрошень. Для захисту сервісу бот може показати капчу, сповільнити запити або тимчасово обмежити доступ.
@@ -50,6 +56,8 @@ AntiScam — незалежний сервіс у Telegram. Він шукає о
 ## es
 ### Condiciones de uso
 AntiScam es un servicio independiente en Telegram. Busca señales de estafa en enlaces, mensajes, archivos y códigos QR. Puede equivocarse: un resultado sin avisos no demuestra que algo sea seguro. El bot no sustituye al antivirus, a tu banco ni al soporte de Telegram. No envíes dinero ni abras un archivo basándote solo en su respuesta.
+
+La Mini App usa la misma cuenta de Telegram y los límites compartidos. Las comprobaciones y compras requieren aceptar los documentos actuales y verificar la cuenta en el bot.
 
 Lee ambos documentos antes de usar el servicio. Al aceptar, te comprometes a respetar estas condiciones y confirmas que has leído la política de privacidad. Puedes rechazar: las comprobaciones y las compras seguirán bloqueadas. Cuando cambie la versión, se pedirá una nueva confirmación. Recibir noticias y publicar reseñas son decisiones aparte.
 

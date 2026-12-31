@@ -5,7 +5,7 @@ import os
 from pathlib import Path
 import unicodedata
 
-VERSION = "2026-12-31.1"
+VERSION = "2026-12-31.2"
 _DOCS = Path(__file__).resolve().parents[1] / "docs"
 _FILES = {"terms": "TERMS.md", "privacy": "PRIVACY.md"}
 _LABELS = {

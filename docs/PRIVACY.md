@@ -1,10 +1,12 @@
-# AntiScam · Privacy policy · 2026-12-31.1
+# AntiScam · Privacy policy · 2026-12-31.2
 
 Further information: [Telegram’s privacy policy](https://telegram.org/privacy), [bot platform terms](https://telegram.org/tos/bot-developers) and [data protection rights where the GDPR applies](https://commission.europa.eu/law/law-topic/data-protection/information-individuals_en).
 
 ## ru
 ### Политика конфиденциальности: что получает бот
 Telegram доставляет боту ваши сообщения, числовой ID, язык и, если указан, @username. Railway размещает приложение и его рабочую базу. Для работы сервиса оператор хранит ID и доступное имя пользователя, настройки, статус проверки, версию и время принятия документов, счётчики использования и состояние Premium. Проверки частоты запросов и капча помогают пресекать автоматические злоупотребления.
+
+В Mini App Telegram передаёт серверу подписанные данные входа (ID, доступное имя и технические поля). Сервер проверяет подпись и срок действия, затем использует тот же аккаунт, лимиты и настройки. Поля авторизации не публикуются и не добавляются в историю. Материал, который вы сами выбираете для веб-проверки, передаётся по HTTPS на сервер проекта; файлы и QR обрабатываются временно, без постоянного хранения исходных файлов. Правила репутационных запросов те же, что в боте.
 
 Тексты для отдельной проверки на мошенничество и изображения с QR обрабатываются на сервере бота, не отправляются как есть в репутационные сервисы и не записываются как переписка в историю проверок. Если вы подключили чат или добавили бота в группу, он получает сообщения в пределах разрешений Telegram. Предупреждение может быть видно собеседнику или группе; режим подключённого чата можно изменить. Отключите бота в Telegram, чтобы остановить проверку будущих сообщений из этого чата.
 
@@ -26,6 +28,8 @@ Telegram доставляет боту ваши сообщения, числов
 ### Privacy policy: what reaches the bot
 Telegram delivers your messages, numeric user ID, language and, if set, username to the bot. Railway hosts the application and its working database. To provide the service, the operator keeps your ID and available username, preferences, verification status, document version and acceptance time, usage counts and Premium status. Rate checks and CAPTCHA help prevent automated abuse.
 
+In the Mini App, Telegram supplies signed login data (ID, available name and technical fields) to the server. The server verifies the signature and age, then uses the same account, limits and preferences. Authorization fields are not published or included in scan history. Material you select for a web check is sent over HTTPS to the project server; files and QR images are processed temporarily without persistent storage of the original files. The same reputation-query rules apply as in the bot.
+
 Text submitted to the dedicated scam-message checker and images submitted for QR decoding are processed on the bot server. They are not sent as such to reputation services or saved as conversations in scan history. When you connect a chat or add the bot to a group, it receives messages within the permissions Telegram grants. The other party or group may see an alert; you can change the alert mode for a connected chat. Disconnect the bot in Telegram to stop future checks in that chat.
 
 ### External checks and your history
@@ -46,6 +50,8 @@ Payments, access, referrals and tickets persist separately from scan history; th
 ### Політика конфіденційності: які дані отримує бот
 Telegram передає боту ваші повідомлення, числовий ID, мову та, за наявності, @username. На Railway розміщені застосунок і його робоча база даних. Для роботи сервісу оператор зберігає ID і доступне ім’я користувача, налаштування, стан перевірки, версію документів і час прийняття, лічильники використання та стан Premium. Обмеження частоти запитів і капча допомагають запобігати автоматичним зловживанням.
 
+У Mini App Telegram передає серверу підписані дані входу (ID, доступне ім’я та технічні поля). Сервер перевіряє підпис і строк дії та використовує той самий акаунт, ліміти й налаштування. Поля авторизації не публікуються і не додаються до історії. Матеріал, який ви обираєте для вебперевірки, передається через HTTPS на сервер проєкту; файли й QR обробляються тимчасово без постійного зберігання оригіналів. Правила репутаційних запитів такі самі, як у боті.
+
 Тексти, надіслані для окремої перевірки повідомлень на шахрайство, та зображення з QR обробляються на сервері бота. Їх не передають як є до репутаційних сервісів і не записують як листування в історію перевірок. Коли ви підключаєте чат або додаєте бота до групи, він отримує повідомлення в межах дозволів Telegram. Попередження можуть бачити співрозмовник чи група; режим сповіщень підключеного чату можна змінити. Відключіть бота в Telegram, щоб припинити подальші перевірки в цьому чаті.
 
 ### Зовнішні перевірки й історія
@@ -65,6 +71,8 @@ Telegram передає боту ваші повідомлення, числов
 ## es
 ### Política de privacidad: qué recibe el bot
 Telegram entrega al bot tus mensajes, identificador numérico, idioma y, si lo has configurado, nombre de usuario. Railway aloja la aplicación y su base de datos. Para prestar el servicio, el operador guarda el identificador, el nombre de usuario disponible, las preferencias, el estado de verificación, la versión y la hora de aceptación de los documentos, los contadores de uso y el estado de Premium. Los límites de frecuencia y el CAPTCHA ayudan a impedir el abuso automatizado.
+
+En la Mini App, Telegram facilita al servidor datos de acceso firmados (identificador, nombre disponible y campos técnicos). El servidor verifica la firma y la antigüedad y usa la misma cuenta, límites y preferencias. Los campos de autorización no se publican ni se incluyen en el historial. El material que elijas para una comprobación web se envía por HTTPS al servidor del proyecto; los archivos e imágenes QR se procesan temporalmente sin almacenar de forma persistente los originales. Se aplican las mismas reglas de consulta de reputación que en el bot.
 
 El texto enviado al comprobador de mensajes fraudulentos y las imágenes para leer códigos QR se procesan en el servidor del bot. No se envían como tales a servicios de reputación ni se guardan como conversaciones en el historial de comprobaciones. Si conectas un chat o añades el bot a un grupo, recibirá los mensajes que permitan los permisos de Telegram. La otra persona o el grupo pueden ver las alertas; puedes cambiar el modo de aviso de un chat conectado. Desconecta el bot en Telegram para detener futuras comprobaciones en ese chat.
 

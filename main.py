@@ -11,6 +11,7 @@ from contextlib import suppress
 from datetime import datetime, timezone
 from functools import partial
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
@@ -20,7 +21,7 @@ from aiogram.filters import Command, CommandStart
 from aiogram.types import (
     BotCommand, BufferedInputFile, BusinessConnection, CallbackQuery, ErrorEvent, FSInputFile,
     InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto,
-    LabeledPrice, Message, PreCheckoutQuery, Update,
+    LabeledPrice, MenuButtonWebApp, Message, PreCheckoutQuery, Update, WebAppInfo,
 )
 from dotenv import load_dotenv
 from PIL import Image, ImageDraw, ImageFont
@@ -98,6 +99,7 @@ captcha_notices = OrderedDict()
 file_ids: dict = {}     # путь к картинке или стикеру -> file_id в Telegram
 connections = OrderedDict()  # bounded cache: connection_id -> (monotonic deadline, connection)
 bot_username = ""
+miniapp_url: str | None = None  # set only after HTTP listener starts
 recent = OrderedDict()  # bounded per-user times of recent private checks
 report_cache: dict = {}            # nonce -> (owner_id, expiration, CheckResult)
 premium_notices = OrderedDict()  # bounded per-owner notice timestamps
@@ -142,6 +144,28 @@ async def send_sticker(message: Message, name: str):
 
 # ---------- клавиатуры и экраны ----------
 
+def configured_miniapp_url() -> str | None:
+    raw = os.getenv("MINI_APP_URL", "").strip()
+    if not raw:
+        host = os.getenv("RAILWAY_PUBLIC_DOMAIN", "").strip()
+        raw = f"https://{host}" if host else ""
+    if not raw:
+        return None
+    try:
+        parts = urlsplit(raw)
+        if (parts.scheme != "https" or not parts.hostname or parts.username or parts.password
+                or parts.path not in ("", "/") or parts.query or parts.fragment or parts.port is not None
+                or any(c.isspace() for c in raw)):
+            return None
+    except ValueError:
+        return None
+    return raw.rstrip("/") + "/"
+
+
+MINI_APP_LABELS = {"ru": "🌐 Открыть веб-приложение", "en": "🌐 Open web app",
+                   "uk": "🌐 Відкрити вебзастосунок", "es": "🌐 Abrir aplicación web"}
+
+
 def keyboard(*rows) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text=text, url=data) if data.startswith("https://")
@@ -165,7 +189,11 @@ def screen(name: str, lang: str, mode: str = "chat", admin_button: bool = False,
         if admin_button:
             rows.append([(t["btn_admin"], "admin")])
         caption = "\n\n".join(part for part in (t["menu"], status_text, referral_text, t["credits_footer"]) if part)
-        return "menu", caption, keyboard(*rows)
+        markup = keyboard(*rows)
+        if miniapp_url:
+            markup.inline_keyboard.insert(0, [InlineKeyboardButton(
+                text=MINI_APP_LABELS[lang], web_app=WebAppInfo(url=miniapp_url))])
+        return "menu", caption, markup
     if name in safety_center.SCREEN_NAMES:
         picture, caption, rows = safety_center.screen(name, lang, offer_premium=name == "account_hub" and billing.enabled())
         if name == "account_hub":
@@ -640,6 +668,22 @@ async def cmd_start(message: Message, lang: str) -> None:
             reviews.cancel_input(message.from_user.id)
             campaigns.cancel_pending(message.from_user.id)
             await admin.reset_state(message)
+        parts = (message.text or "").split(maxsplit=1)
+        route = parts[1] if len(parts) == 2 else ""
+        direct = {"web_file":"file", "web_qr":"qr", "web_settings":"settings",
+                  "web_protection":"protection", "web_admin":"menu", "web_history":"privacy"}
+        if route in direct:
+            await send_screen(message, direct[route], lang)
+            return
+        if route == "web_support":
+            await support_tickets._show_home(message, lang)
+            return
+        if route == "web_reviews":
+            await reviews._show_public(message, message.from_user.id, lang)
+            return
+        if route == "web_legal":
+            await consent.prompt(message, message.from_user.id, lang, kind="intro")
+            return
         await send_sticker(message, "hello")
         await send_screen(message, "menu", lang)
 
@@ -1429,8 +1473,35 @@ async def main() -> None:
         logger.warning("Secretary Mode is off in @BotFather: private chats cannot be connected")
     if not me.can_read_all_group_messages:
         logger.warning("Group privacy is on in @BotFather: the bot does not see group messages")
-    await setup_profile(bot)
-    await dp.start_polling(bot, tasks_concurrency_limit=64)
+    global miniapp_url
+    runner = None
+    miniapp_url = None
+    # Railway provides PORT for public networking; no public domain is invented.
+    # An optional web listener failure must not stop the existing Telegram bot.
+    if os.getenv("RAILWAY_ENVIRONMENT_ID") or os.getenv("PORT") or os.getenv("MINI_APP_URL"):
+        try:
+            from miniapp import start_miniapp
+            port = int(os.getenv("PORT", "8080"))
+            if not 1 <= port <= 65535:
+                raise ValueError("Invalid web port")
+            runner = await start_miniapp(bot, BOT_TOKEN, port=port, bot_username=bot_username, sb_key=SB_KEY, vt_key=VT_KEY)
+            miniapp_url = configured_miniapp_url()
+            logger.info("AntiScam Mini App HTTP listener started on port %d", port)
+        except Exception as error:
+            logger.error("Mini App listener unavailable (%s); bot will continue", type(error).__name__)
+    try:
+        await setup_profile(bot)
+        if miniapp_url:
+            try:
+                await bot.set_chat_menu_button(menu_button=MenuButtonWebApp(
+                    text="AntiScam Web", web_app=WebAppInfo(url=miniapp_url)))
+            except TelegramAPIError as error:
+                logger.warning("Mini App menu button not set (%s)", type(error).__name__)
+        await dp.start_polling(bot, tasks_concurrency_limit=64)
+    finally:
+        if runner is not None:
+            await runner.cleanup()
+        miniapp_url = None
 
 
 if __name__ == "__main__":

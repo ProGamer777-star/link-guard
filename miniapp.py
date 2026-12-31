@@ -1,0 +1,477 @@
+"""Authenticated Telegram Mini App API; shares the bot's SQLite and quota.
+
+All endpoints derive the actor exclusively from Telegram-signed initData. No URL
+visits, scripts, file execution or third-party uploads. The bearer is not stored.
+"""
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import hmac
+import json
+import logging
+import re
+import time
+import unicodedata
+from pathlib import Path
+from types import SimpleNamespace
+from urllib.parse import parse_qsl, unquote, urlsplit
+
+from aiohttp import web
+from aiogram.types import LabeledPrice
+
+import admin_roles
+from abuse_guard import AbuseGuard, LaneLimits, Limit
+import billing
+import campaigns
+import checker
+import consent
+import extras
+import history_export
+import payment_store
+from premium_texts import COPY as PREMIUM_TEXTS
+import safety_center
+import storage
+from texts import TEXTS
+
+logger = logging.getLogger(__name__)
+INDEX = Path(__file__).parent / "web" / "index.html"
+AUTH_MAX_AGE = 3600
+AUTH_LIMIT = 8192
+JSON_LIMIT = 64 * 1024
+UPLOAD_LIMIT = 10 * 1024 * 1024
+FUTURE_SKEW = 30
+_BAD_PERCENT = re.compile(r"%(?![0-9a-fA-F]{2})")
+_KEY = re.compile(r"[a-zA-Z0-9_]{1,48}\Z")
+_HASH = re.compile(r"[a-f0-9]{64}\Z")
+_USER_NAME = re.compile(r"[A-Za-z0-9_]{5,32}\Z")
+
+
+class ApiError(Exception):
+    def __init__(self, status: int, code: str, message: str, *, retry_after: int | None = None):
+        self.status, self.code, self.message = status, code, message
+        self.retry_after = retry_after
+
+
+def _unique_pairs(pairs):
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError("duplicate key")
+        obj[key] = value
+    return obj
+
+
+def _no_constant(_value):
+    raise ValueError("non-finite JSON")
+
+
+def _json(raw):
+    return json.loads(raw, object_pairs_hook=_unique_pairs, parse_constant=_no_constant)
+
+
+def validate_init_data(init_data: str, token: str, *, now: float | None = None) -> dict:
+    """HMAC per https://core.telegram.org/bots/webapps#validating-data-received-via-the-mini-app."""
+    invalid = ApiError(401, "invalid_auth", "Откройте приложение через Telegram.")
+    try:
+        if (not isinstance(init_data, str) or not 1 <= len(init_data) <= AUTH_LIMIT
+                or not token or _BAD_PERCENT.search(init_data)):
+            raise invalid
+        pairs = parse_qsl(init_data, strict_parsing=True, keep_blank_values=True,
+                          encoding="utf-8", errors="strict", max_num_fields=24)
+        fields = _unique_pairs(pairs)
+        if any(not _KEY.fullmatch(key) or "\n" in value or "\r" in value or "\x00" in value
+               for key, value in fields.items()):
+            raise invalid
+        received_hash = fields.pop("hash", "")
+        if not _HASH.fullmatch(received_hash):
+            raise invalid
+        check = "\n".join(f"{key}={value}" for key, value in sorted(fields.items()))
+        secret = hmac.new(b"WebAppData", token.encode("utf-8"), hashlib.sha256).digest()
+        expected = hmac.new(secret, check.encode("utf-8"), hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(received_hash, expected):
+            raise invalid
+        value = fields.get("auth_date", "")
+        if not re.fullmatch(r"[0-9]{1,12}", value):
+            raise invalid
+        auth_date, current = int(value), time.time() if now is None else now
+        if auth_date > current + FUTURE_SKEW or current - auth_date > AUTH_MAX_AGE:
+            raise ApiError(401, "expired_auth", "Сеанс истёк. Откройте приложение заново.")
+        user = _json(fields.get("user", ""))
+        if (not isinstance(user, dict) or type(user.get("id")) is not int
+                or not 0 < user["id"] < 2**52 or user.get("is_bot", False) is not False):
+            raise invalid
+        name = user.get("first_name", "")
+        if not isinstance(name, str) or not name.strip() or len(name) > 256:
+            raise invalid
+        sanitized = "".join(c for c in name if not unicodedata.category(c).startswith("C"))[:64].strip()
+        if not sanitized:
+            raise invalid
+        lang = user.get("language_code", "")
+        lang = lang.lower().split("-", 1)[0] if isinstance(lang, str) else ""
+        return {"id": user["id"], "first_name": sanitized, "lang": lang if lang in TEXTS else "en"}
+    except ApiError:
+        raise
+    except (ValueError, UnicodeError, TypeError, RecursionError):
+        raise invalid from None
+
+
+@web.middleware
+async def secure_response(request, handler):
+    """No CORS, cookies, external redirects or credential-bearing access logs."""
+    try:
+        response = await handler(request)
+    except ApiError as exc:
+        response = web.json_response({"error": exc.code, "message": exc.message}, status=exc.status)
+        if exc.retry_after is not None:
+            response.headers["Retry-After"] = str(exc.retry_after)
+    except web.HTTPException as exc:
+        response = web.json_response({"error": "invalid_request", "message": "Запрос не поддерживается."}, status=exc.status)
+    except Exception as exc:
+        # Never log submitted URLs/text, auth material, or exception messages from providers.
+        logger.warning("Mini App request failed (%s)", type(exc).__name__)
+        response = web.json_response({"error": "service_unavailable", "message": "Сервис временно недоступен."}, status=503)
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
+    response.headers["Content-Security-Policy"] = (
+        "default-src 'none'; script-src 'self' 'unsafe-inline' https://telegram.org; "
+        "style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; "
+        "connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; "
+        "frame-ancestors https://web.telegram.org https://*.telegram.org https://t.me")
+    return response
+
+
+
+
+class MiniApi:
+    def __init__(self, bot, token: str, *, bot_username: str, sb_key: str, vt_key: str):
+        if not token:
+            raise ValueError("Bot token required")
+        if not isinstance(bot_username, str) or not _USER_NAME.fullmatch(bot_username):
+            raise ValueError("Bot username required")
+        self.bot, self.token = bot, token
+        self.bot_link = f"https://t.me/{bot_username}"
+        self.sb_key, self.vt_key = sb_key, vt_key
+        # Independent bounded lanes keep web bursts from exhausting the bot's own update slots.
+        self.guard = AbuseGuard()
+        # One anonymous/global budget per lane, not keyed to IP or caller-supplied forwarding
+        # headers. This admits HMAC validation only; the verified-user guard holds the actual work.
+        public_limits = {kind: LaneLimits(limit, limit, limit) for kind, limit in {
+            "light": Limit(120, 60, 32), "heavy": Limit(48, 24, 12), "control": Limit(64, 32, 16)
+        }.items()}
+        self.public_guard = AbuseGuard(limits=public_limits, max_keys=4)
+
+    def actor(self, request) -> dict:
+        kind = ("heavy" if request.path in {"/api/check", "/api/upload"}
+                else "light" if request.path == "/api/session" else "control")
+        permit = self.public_guard.admit(None, None, kind=kind)
+        if not permit.allowed:
+            raise ApiError(429, "rate_limited", "Слишком много запросов. Подождите немного.",
+                           retry_after=max(permit.retry_after, 1))
+        with permit:
+            return self._verified_actor(request)
+
+    def _verified_actor(self, request) -> dict:
+        headers = request.headers.getall("Authorization", [])
+        if len(headers) != 1 or not headers[0].startswith("tma "):
+            raise ApiError(401, "invalid_auth", "Откройте приложение через Telegram.")
+        return validate_init_data(headers[0][4:], self.token)
+
+    def admit(self, actor, kind="light"):
+        permit = self.guard.admit(actor["id"], actor["id"], kind=kind)
+        if not permit.allowed:
+            raise ApiError(429, "rate_limited", "Слишком много запросов. Подождите немного.",
+                           retry_after=max(permit.retry_after, 1))
+        return permit
+
+    async def status(self, actor):
+        verified, stored_lang = await storage.get_user(actor["id"])
+        accepted = await consent.has_accepted(actor["id"])
+        actor["lang"] = stored_lang if stored_lang in TEXTS else actor["lang"]
+        return verified, accepted
+
+    async def ready(self, actor):
+        verified, accepted = await self.status(actor)
+        if not (verified and accepted):
+            raise ApiError(403, "onboarding_required", "Сначала примите документы и пройдите проверку в личном чате бота.")
+
+    async def account(self, uid):
+        status = await billing.account_status(uid)
+        return {"premium": status.premium, "remaining": status.remaining, "free_daily": status.daily_limit,
+                "premium_until": status.premium_until, "used_today": status.used_today, "reset_at": status.reset_at}
+
+    async def history(self, uid, lang):
+        _, rows = await storage.history(uid, limit=storage.HISTORY_LIMIT)
+        return [{"target": history_export.display_target(target, lang),
+                 "verdict": verdict if verdict in history_export.VERDICTS else "unknown", "created": created}
+                for target, verdict, created in rows]
+
+    async def settings(self, uid):
+        mode = await storage.get_alert_mode(uid)
+        return {"news": await campaigns.has_news(uid), "alert_mode": mode if mode in {"me", "chat"} else "chat"}
+
+    async def session(self, request):
+        actor = self.actor(request)
+        with self.admit(actor):
+            if request.can_read_body:
+                await json_body(request, set())
+            verified, accepted = await self.status(actor)
+            result = {"user": actor, "verified": verified, "accepted": accepted,
+                      "account": None, "referral": None, "history": [], "plans": [], "settings": None,
+                      "is_admin": False, "bot_link": self.bot_link}
+            if verified and accepted:
+                uid = actor["id"]
+                referral = await storage.referral_progress(uid)
+                result.update(account=await self.account(uid), history=await self.history(uid, actor["lang"]),
+                              referral={"confirmed": referral.confirmed, "goal": billing.REFERRAL_GOAL,
+                                        "progress": referral.progress, "earned_months": referral.earned_months,
+                                        "link": f"{self.bot_link}?start=ref_{uid}"},
+                              plans=[{"months": m, "stars": billing.plan_price(m)}
+                                     for m in billing.TERMS if billing.plan_available(m)],
+                              settings=await self.settings(uid), is_admin=await admin_roles.is_admin(uid))
+            return web.json_response(result)
+
+    async def reserve_quota(self, actor):
+        if not await billing.take_check(actor["id"]):
+            raise ApiError(429, "quota_exhausted", "Дневной лимит проверок исчерпан.")
+
+    async def result(self, actor, flags, *, kind, target=None):
+        # A lack of indicators in heuristic or passive checks is never proof of safety.
+        levels = {flag["level"] for flag in flags}
+        verdict = "danger" if "critical" in levels else "warning" if "warning" in levels else "unknown"
+        lang = actor["lang"]
+        messages = {
+            "ru": {"danger": "Обнаружены серьёзные признаки угрозы", "warning": "Обнаружены признаки риска или проверка неполная",
+                   "unknown": "Явных признаков не найдено. Безопасность не подтверждена.",
+                   "description": "Оценка ограничена доступными признаками. Не открывайте сомнительные материалы и не вводите личные данные."},
+            "en": {"danger": "Serious threat indicators found", "warning": "Risk indicators found or check incomplete",
+                   "unknown": "No clear indicators found. Safety is not confirmed.",
+                   "description": "The assessment is limited to available signals. Do not open suspicious material or enter personal data."},
+            "uk": {"danger": "Виявлено серйозні ознаки загрози", "warning": "Виявлено ознаки ризику або перевірка неповна",
+                   "unknown": "Явних ознак не виявлено. Безпека не підтверджена.",
+                   "description": "Оцінка обмежена доступними ознаками. Не відкривайте підозрілі матеріали та не вводьте особисті дані."},
+            "es": {"danger": "Se detectaron indicios graves", "warning": "Indicios de riesgo o revisión incompleta",
+                   "unknown": "Sin indicios claros. La seguridad no está confirmada.",
+                   "description": "La evaluación se limita a las señales disponibles. No abras material sospechoso ni introduzcas datos personales."},
+        }[lang]
+        # Match chat privacy: dedicated text never enters history; QR raw contents never enter history.
+        # Consent may have changed during a long scan; discard its result instead of saving it then.
+        await self.ready(actor)
+        if target is not None:
+            await storage.add_check(actor["id"], target, verdict)
+        return web.json_response({"verdict": verdict, "title": messages[verdict], "description": messages["description"],
+                                  "flags": flags[:32], "account": await self.account(actor["id"]),
+                                  "history": await self.history(actor["id"], actor["lang"])})
+
+    async def check(self, request):
+        actor = self.actor(request)
+        with self.admit(actor, "heavy"):
+            await self.ready(actor)
+            data = await json_body(request, {"type", "value"})
+            mode, raw = data["type"], data["value"]
+            if not isinstance(raw, str) or not raw.strip() or mode not in ("link", "text"):
+                raise invalid_request()
+            if len(raw) > (checker.MAX_URL_LENGTH if mode == "link" else extras.MAX_TEXT):
+                raise invalid_request()
+            if mode == "link":
+                value = raw.strip()
+                if not value.lower().startswith(("http://", "https://")):
+                    # Respect existing bare-domain extraction without repairing ambiguous syntax.
+                    matches = checker.extract_urls(value)
+                    if len(matches) != 1 or matches[0].lower() != "https://" + value.lower():
+                        raise invalid_request()
+                    value = matches[0]
+                await self.reserve_quota(actor)
+                checked = await checker.analyze_url(value, self.sb_key, self.vt_key)
+                target = checked.domain or TEXTS[actor["lang"]]["d_unknown"]
+                return await self.result(actor, self.url_flags(checked, actor["lang"]), kind=mode, target=target)
+            await self.reserve_quota(actor)
+            lang = actor["lang"]
+            texts = TEXTS[lang]["scam"]
+            flags = [{"level": "warning", "text": texts.get(code, safety_center.COPY[lang]["scam_unknown"])}
+                     for code in extras.scam_signs(raw)]
+            return await self.result(actor, flags, kind=mode)
+
+    @staticmethod
+    def url_flags(result, lang):
+        labels = TEXTS[lang]["url_flags"]
+        flags = []
+        for flag in sorted(result.flags, key=lambda x: {"critical": 0, "warning": 1}.get(x.level, 2))[:32]:
+            template = labels.get(flag.code, flag.text)
+            try:
+                value = template.format(**flag.meta)
+            except (KeyError, ValueError):
+                value = flag.text
+            flags.append({"level": flag.level, "text": value[:300]})
+        return flags
+
+    async def upload(self, request):
+        actor = self.actor(request)
+        with self.admit(actor, "heavy"):
+            await self.ready(actor)
+            mode = request.headers.get("X-Scan-Type", "")
+            name = request.headers.get("X-File-Name", "")
+            mime = request.headers.get("X-File-Mime", "application/octet-stream")
+            if (mode not in {"file", "qr"} or request.content_type != "application/octet-stream"
+                    or not 1 <= len(name) <= 1024 or _BAD_PERCENT.search(name) or len(mime) > 100
+                    or not re.fullmatch(r"[a-zA-Z0-9.+_-]+/[a-zA-Z0-9.+_-]+", mime)):
+                raise invalid_request()
+            try:
+                name = unquote(name, encoding="utf-8", errors="strict")
+            except UnicodeError:
+                raise invalid_request() from None
+            if not 1 <= len(name) <= 255 or any(unicodedata.category(c) in {"Cs", "Cc"} for c in name):
+                raise invalid_request()
+            data = await read_body(request, UPLOAD_LIMIT)
+            if not data:
+                raise invalid_request()
+            await self.reserve_quota(actor)
+            lang = actor["lang"]
+            if mode == "file":
+                # Adapter for existing bounded metadata/hash-only file checker. Never write uploaded bytes to disk.
+                class UploadedFile:
+                    async def download(self, _file_id, *, destination):
+                        destination.write(data)
+                message = SimpleNamespace(document=SimpleNamespace(file_name=name, file_size=len(data),
+                                                                    mime_type=mime, file_id="upload"))
+                checked = await checker.check_file(UploadedFile(), message, self.vt_key)
+                labels = TEXTS[lang]["file_flags"]
+                flags = [{"level": level, "text": labels.get(code, code).format(**meta)}
+                         for level, code, meta in checked.flags]
+                # Store only a recognised printable basename, never a path/untrusted raw name.
+                target, _kind = history_export.sanitize_target(name)
+                return await self.result(actor, flags, kind=mode, target=target or TEXTS[lang]["d_unknown"])
+            codes, complete = await asyncio.to_thread(extras.scan_qr, data)
+            flags = []
+            for code in codes[:3]:
+                if code.lower().startswith("tg://login"):
+                    flags.append({"level": "critical", "text": TEXTS[lang]["tg_login"]})
+                elif code.lower().startswith(("http://", "https://")):
+                    flags.extend(self.url_flags(await checker.analyze_url(code, self.sb_key, self.vt_key), lang))
+                else:
+                    flags.append({"level": "warning", "text": {"ru": "Содержимое QR скрыто; тип данных не проверен.",
+                        "en": "QR content hidden; data type not verified.", "uk": "Вміст QR приховано; тип даних не перевірено.",
+                        "es": "Contenido QR oculto; tipo no verificado."}[lang]})
+            if not complete or len(codes) > 3 or not codes:
+                flags.append({"level": "warning", "text": {"ru": "QR не найден или распознан не полностью.",
+                    "en": "No QR found or decoding incomplete.", "uk": "QR не знайдено або розпізнано не повністю.",
+                    "es": "QR no encontrado o decodificación incompleta."}[lang]})
+            # Always generic QR marker; decoded address or non-web payload never stored.
+            return await self.result(actor, flags, kind=mode, target="QR")
+
+    async def change_settings(self, request):
+        actor = self.actor(request)
+        with self.admit(actor, "control"):
+            await self.ready(actor)
+            data = await json_body(request, {"news", "alert_mode"}, exact=False)
+            if not data or ("news" in data and type(data["news"]) is not bool) or (
+                    "alert_mode" in data and data["alert_mode"] not in ("me", "chat")):
+                raise invalid_request()
+            if "news" in data:
+                await campaigns.set_news(actor["id"], data["news"])
+            if "alert_mode" in data:
+                await storage.save_user(actor["id"], "alert_mode", data["alert_mode"])
+            return web.json_response({"settings": await self.settings(actor["id"])})
+
+    async def clear_history(self, request):
+        actor = self.actor(request)
+        with self.admit(actor, "control"):
+            await self.ready(actor)
+            data = await json_body(request, {"confirm"})
+            if data["confirm"] is not True:
+                raise invalid_request()
+            await storage.clear_history(actor["id"])
+            return web.json_response({"history": []})
+
+    async def invoice(self, request):
+        actor = self.actor(request)
+        with self.admit(actor, "control"):
+            await self.ready(actor)
+            data = await json_body(request, {"months"})
+            months = data["months"]
+            if type(months) is not int or not billing.plan_available(months):
+                raise invalid_request()
+            uid, stars = actor["id"], billing.plan_price(months)
+            try:
+                storage.premium_expiry(max(time.time(), await storage.premium_until(uid)), months, "months")
+            except ValueError:
+                raise invalid_request() from None
+            payload = await payment_store.create_invoice(uid, months, stars)
+            copy = PREMIUM_TEXTS[actor["lang"]]
+            term = copy["terms"][months]
+            url = await self.bot.create_invoice_link(title="AntiScam Premium", description=copy["description"].format(term=term),
+                payload=payload, currency="XTR", provider_token="", prices=[LabeledPrice(label=f"Premium · {term}", amount=stars)])
+            parsed = urlsplit(url)
+            if parsed.scheme != "https" or parsed.hostname != "t.me" or parsed.username or parsed.password:
+                raise ApiError(503, "service_unavailable", "Telegram не подтвердил счёт.")
+            return web.json_response({"url": url})
+
+
+def invalid_request():
+    return ApiError(400, "invalid_request", "Проверьте параметры запроса.")
+
+
+async def read_body(request, limit):
+    if request.headers.get("Content-Encoding", "identity").lower() != "identity":
+        raise invalid_request()
+    if request.content_length is not None and request.content_length > limit:
+        raise ApiError(413, "too_large", "Материал превышает допустимый размер.")
+    result = bytearray()
+    try:
+        async with asyncio.timeout(15):
+            async for chunk in request.content.iter_chunked(64 * 1024):
+                if len(result) + len(chunk) > limit:
+                    raise ApiError(413, "too_large", "Материал превышает допустимый размер.")
+                result.extend(chunk)
+    except TimeoutError:
+        raise ApiError(408, "request_timeout", "Загрузка заняла слишком много времени.") from None
+    return bytes(result)
+
+
+async def json_body(request, keys, *, exact=True):
+    if request.content_type != "application/json":
+        raise invalid_request()
+    raw = await read_body(request, JSON_LIMIT)
+    try:
+        data = _json(raw.decode("utf-8"))
+    except (UnicodeError, ValueError, RecursionError):
+        raise invalid_request() from None
+    if not isinstance(data, dict) or (data.keys() != keys if exact else not data.keys() <= keys):
+        raise invalid_request()
+    return data
+
+
+async def index(_request):
+    return web.FileResponse(INDEX)
+
+
+async def health(_request):
+    return web.json_response({"status": "ok"})
+
+
+def create_app(bot, token, *, bot_username="AntiScaming22_bot", sb_key="", vt_key="") -> web.Application:
+    api = MiniApi(bot, token, bot_username=bot_username, sb_key=sb_key, vt_key=vt_key)
+    app = web.Application(client_max_size=UPLOAD_LIMIT, middlewares=[secure_response])
+    app.router.add_get("/", index)
+    app.router.add_get("/healthz", health)
+    app.router.add_post("/api/session", api.session)
+    app.router.add_post("/api/check", api.check)
+    app.router.add_post("/api/upload", api.upload)
+    app.router.add_post("/api/settings", api.change_settings)
+    app.router.add_post("/api/history/clear", api.clear_history)
+    app.router.add_post("/api/invoice", api.invoice)
+    return app
+
+
+async def start_miniapp(bot, token, host="0.0.0.0", port=8080, *, bot_username="AntiScaming22_bot", sb_key="", vt_key="") -> web.AppRunner:
+    runner = web.AppRunner(create_app(bot, token, bot_username=bot_username, sb_key=sb_key, vt_key=vt_key),
+                           access_log=None, shutdown_timeout=2, auto_decompress=False, max_field_size=AUTH_LIMIT + 16)
+    try:
+        await runner.setup()
+        await web.TCPSite(runner, host=host, port=port).start()
+    except BaseException:
+        await runner.cleanup()
+        raise
+    return runner
