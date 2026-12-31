@@ -4,13 +4,16 @@ import logging
 import secrets
 import time
 from pathlib import Path
+from datetime import datetime, timezone
 
 from aiogram import Bot, F, Router
 from aiogram.enums import ChatType
-from aiogram.exceptions import TelegramAPIError, TelegramRetryAfter
+from aiogram.exceptions import (TelegramAPIError, TelegramBadRequest, TelegramForbiddenError,
+                                TelegramNotFound, TelegramRetryAfter)
 from aiogram.types import CallbackQuery, FSInputFile, InlineKeyboardButton, InlineKeyboardMarkup
 
 import billing
+import campaign_runs
 import consent
 import storage
 
@@ -86,6 +89,7 @@ def _owner(call):
 
 
 async def init():
+    await campaign_runs.init()
     async with storage._db() as db:
         await db.execute("CREATE TABLE IF NOT EXISTS campaign_subscribers (user_id INTEGER PRIMARY KEY, opted_in INTEGER NOT NULL CHECK(opted_in IN (0,1)))")
 
@@ -135,6 +139,7 @@ async def home(call: CallbackQuery):
     PENDING.pop(call.from_user.id, None)
     await call.answer()
     rows = [[(f"{name} · {len(keys)}", f"campaigns:category:{key}")] for key,(name,keys) in CATEGORIES.items()]
+    rows.append([("История отправок", "campaigns:history")])
     rows.append([("Назад", "admin")])
     await call.message.answer(f"<b>Рассылки AntiScam</b>\n\n{len(TEMPLATES)} готовых шаблонов с картинками, на четырёх языках. Получат только пользователи, подписавшиеся на новости. Доступно: {len(await recipients())}.\n\nВыберите тему для предпросмотра; без подтверждения ничего не отправится.", reply_markup=_kb(*rows))
 
@@ -175,40 +180,107 @@ async def preview(call: CallbackQuery):
         PENDING[uid] = (key, token, time.monotonic()+600, sent.message_id, planned)
 
 
-async def _deliver(bot: Bot, owner_id: int, key: str, planned: tuple[int, ...]):
+@router.callback_query(F.data == "campaigns:history")
+async def history(call: CallbackQuery):
+    if not _owner(call):
+        await call.answer("Нет доступа", show_alert=True); return
+    cancel_pending(call.from_user.id)
+    await call.answer()
+    rows = await campaign_runs.recent(call.from_user.id)
+    lines = ["<b>История рассылок</b>", "Последние 10 запусков. Неясная доставка никогда не повторяется автоматически."]
+    labels = {"completed": "Завершена", "interrupted": "Прервана", "running": "Идёт"}
+    for rid, kind, when, status, planned, started, sent, skipped, unknown in rows:
+        title = TEMPLATES[kind][1][0] if kind in TEMPLATES else "Ручная рассылка"
+        date = datetime.fromtimestamp(when, timezone.utc).strftime("%d.%m %H:%M UTC")
+        unknown += started-sent-skipped-unknown
+        lines.append(f"<b>#{rid} · {title}</b> · {date}\n{labels[status]} · доставлено {sent}/{planned}, "
+                     f"пропущено {skipped}, неясно {unknown}, не начато {planned-started}.")
+    if not rows:
+        lines.append("Пока нет запусков.")
+    await call.message.answer("\n\n".join(lines), reply_markup=_kb([("Обновить", "campaigns:history")],
+                                                                  [("Назад", "campaigns:home")]))
+
+
+async def reserve(owner, kind, planned):
+    """One local sender for both manual and template campaigns; persisted before scheduling."""
     global ACTIVE
-    sent = skipped = 0
+    if ACTIVE:
+        return None
+    ACTIVE = True
+    try:
+        run_id = await campaign_runs.begin(owner, kind, len(planned))
+        if run_id is not None:
+            return run_id
+    except BaseException:
+        ACTIVE = False
+        raise
+    ACTIVE = False
+    return None
+
+
+async def run_delivery(bot, owner, run_id, planned, sender):
+    """Only retry a definite Telegram 429; reconcile eligibility before each attempt."""
+    global ACTIVE
+    completed = False
     try:
         for uid in planned:
-            lang = await recipient_language(uid)
-            if lang is None:
-                skipped += 1; continue
-            t = LABELS[lang]
-            picture, caption = render(key,lang)
-            markup = _kb([(t[0],CTA[key])],[(t[1],"campaigns:off")])
+            await campaign_runs.started(run_id)
+            outcome = "skipped"
             for attempt in range(2):
+                lang = await recipient_language(uid)
+                if lang is None:
+                    break
                 try:
-                    await bot.send_photo(uid, FSInputFile(picture), caption=caption, reply_markup=markup)
-                    sent += 1; break
+                    await sender(uid, lang)
+                    outcome = "sent"
+                    break
                 except TelegramRetryAfter as e:
-                    if attempt or e.retry_after > 300:
-                        skipped += 1; break
+                    if attempt or not 0 <= e.retry_after <= 300:
+                        break
                     await asyncio.sleep(e.retry_after+0.5)
-                    if await recipient_language(uid) is None:
-                        skipped += 1; break
+                except (TelegramBadRequest, TelegramForbiddenError, TelegramNotFound):
+                    break
                 except TelegramAPIError:
-                    skipped += 1; break
+                    outcome = "uncertain"
+                    break
+            await campaign_runs.result(run_id, outcome)
             await asyncio.sleep(.075)
-        await bot.send_message(owner_id, f"Рассылка завершена. Отправлено: {sent}. Пропущено: {skipped}.")
+        completed = True
     except Exception:
         logger.exception("Campaign interrupted")
     finally:
-        ACTIVE = False
+        try:
+            result = await campaign_runs.finish(run_id, completed=completed)
+        finally:
+            ACTIVE = False
+    if result:
+        status, planned_n, started, sent, skipped, uncertain = result
+        label = "завершена" if status == "completed" else "прервана"
+        try:
+            await bot.send_message(owner, f"Рассылка #{run_id} {label}. Доставлено: {sent}/{planned_n}. "
+                                   f"Пропущено: {skipped}. Неясно: {uncertain}. Не начато: {planned_n-started}.",
+                                   reply_markup=_kb([("История отправок", "campaigns:history")]))
+        except TelegramAPIError:
+            logger.info("Campaign summary could not be delivered")
+
+
+async def _deliver(bot: Bot, owner_id: int, key: str, planned: tuple[int, ...], run_id: int):
+    async def sender(uid, lang):
+        t = LABELS[lang]
+        picture, caption = render(key,lang)
+        markup = _kb([(t[0],CTA[key])],[(t[1],"campaigns:off")])
+        await bot.send_photo(uid, FSInputFile(picture), caption=caption, reply_markup=markup)
+    await run_delivery(bot, owner_id, run_id, planned, sender)
+
+
+def launch(coro):
+    task = asyncio.create_task(coro)
+    TASKS.add(task)
+    task.add_done_callback(TASKS.discard)
 
 
 @router.callback_query(F.data.startswith("campaigns:confirm:"))
 async def confirm(call: CallbackQuery, bot: Bot):
-    global ACTIVE
     if not _owner(call):
         await call.answer("Нет доступа", show_alert=True); return
     uid = call.from_user.id
@@ -216,10 +288,10 @@ async def confirm(call: CallbackQuery, bot: Bot):
     if (not pending or pending[1] != call.data.rsplit(":",1)[-1]
             or pending[2] < time.monotonic() or pending[3] != call.message.message_id):
         await call.answer("Предпросмотр устарел. Откройте шаблон снова.",show_alert=True); return
-    if ACTIVE:
-        await call.answer("Другая рассылка ещё выполняется.",show_alert=True); return
+    # Consume the exact confirmation before any await to prevent double activation.
     PENDING.pop(uid, None)
-    ACTIVE = True
-    task = asyncio.create_task(_deliver(bot,uid,pending[0],pending[4])); TASKS.add(task)
+    run_id = await reserve(uid, pending[0], pending[4])
+    if run_id is None:
+        await call.answer("Другая рассылка ещё выполняется. Откройте шаблон снова.",show_alert=True); return
+    launch(_deliver(bot,uid,pending[0],pending[4],run_id))
     await call.answer("Рассылка запущена")
-    task.add_done_callback(TASKS.discard)

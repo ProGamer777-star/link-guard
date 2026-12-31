@@ -13,7 +13,7 @@ from unittest.mock import patch
 from aiogram import Bot
 from aiogram.client.session.base import BaseSession
 from aiogram.enums import ChatType
-from aiogram.types import CallbackQuery, Chat, InaccessibleMessage, Message, PhotoSize, Update, User
+from aiogram.types import CallbackQuery, Chat, InaccessibleMessage, Message, MessageId, PhotoSize, Update, User
 
 import admin
 import admin_roles
@@ -61,6 +61,8 @@ class OfflineTelegramSession(BaseSession):
     async def make_request(self, bot, method, timeout=None):
         name = method.__api_method__
         self.calls.append(method)
+        if name == "copyMessage":
+            return MessageId(message_id=self.allocate())
         if name == "getMe":
             return self.identity
         if name in {"answerCallbackQuery", "answerPreCheckoutQuery", "deleteMessage", "sendChatAction", "editUserStarSubscription"}:
@@ -362,6 +364,33 @@ class DispatcherRoutingTests(DispatcherFixture):
         self.assertIn("screen:file", actions(delivered[0]))
         self.assertIn("campaigns:off", actions(delivered[0]))
         self.assertFalse(campaigns.ACTIVE)
+
+    async def test_manual_broadcast_real_dispatcher_snapshot_and_navigation(self):
+        await campaigns.set_news(ALICE, True)
+        await campaigns.set_news(DELEGATE, True)
+        await self.feed_callback(OWNER, "admin:broadcast")
+        calls = await self.feed_message(OWNER, "Offline announcement")
+        action = self.find_action(calls, "admin:send:")
+        mid = admin.state[OWNER]["confirmation_id"]
+        await self.feed_callback(OWNER, "admin:stats")
+        self.assertNotIn(OWNER, admin.state)
+        self.assert_one_ack(await self.feed_callback(OWNER, action, message_id=mid), only=True)
+        await self.feed_callback(OWNER, "admin:broadcast")
+        calls = await self.feed_message(OWNER, "Offline announcement")
+        action = self.find_action(calls, "admin:send:")
+        mid = admin.state[OWNER]["confirmation_id"]
+        await campaigns.set_news(DELEGATE, False)
+        await campaigns.set_news(BOB, True)
+        offset = len(self.session.calls)
+        self.assert_one_ack(await self.feed_callback(OWNER, action, message_id=mid))
+        if campaigns.TASKS:
+            await asyncio.wait_for(asyncio.gather(*tuple(campaigns.TASKS)), timeout=2)
+        copies = [m for m in self.session.calls[offset:] if m.__api_method__ == "copyMessage"]
+        self.assertEqual([m.chat_id for m in copies], [ALICE])
+        self.assertIn("campaigns:off", actions(copies[0]))
+        history = await self.feed_callback(OWNER, "campaigns:history")
+        self.assertTrue(any("Завершена" in (getattr(m, "text", "") or "") for m in history))
+        self.assert_one_ack(await self.feed_callback(DELEGATE, "campaigns:history"), only=True)
 
     async def test_valid_real_dispatcher_routes_still_work_and_use_private_ui(self):
         for uid, data in ((ALICE, "screen:menu"), (ALICE, "guide:0"), (ALICE, "quiz:0:0"),

@@ -9,7 +9,7 @@ from html import escape
 
 from aiogram import Bot, F, Router
 from aiogram.enums import ChatType
-from aiogram.exceptions import TelegramAPIError, TelegramRetryAfter
+from aiogram.exceptions import TelegramAPIError
 from aiogram.types import (
     CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton,
     KeyboardButtonRequestUsers, Message, ReplyKeyboardMarkup, ReplyKeyboardRemove,
@@ -18,7 +18,7 @@ from aiogram.types import (
 import admin_overview
 import admin_roles
 import billing
-import consent
+import campaigns
 import payment_store
 import storage
 
@@ -43,7 +43,6 @@ async def _admin_callback(call: CallbackQuery) -> bool:
 
 router.callback_query.filter(F.message.func(lambda message: isinstance(message, Message)), _admin_callback)
 state: dict[int, dict] = {}  # One isolated pending workflow per immutable Telegram user ID.
-tasks: set = set()
 refunding: set[int] = set()
 
 
@@ -471,9 +470,21 @@ async def handle_input(message: Message) -> bool:
             return True
         flow["step"] = "broadcast_confirm"
         flow["message_id"] = message.message_id
-        count = len(await _accepted_verified_users())
-        await message.answer(f"Отправить это сообщение {count} пользователям?",
-                             reply_markup=kb([("✅ Отправить", "admin:send")], BACK))
+        planned = tuple(uid for uid, _ in await campaigns.recipients())
+        if state.get(actor) is not flow:
+            return True
+        if not planned:
+            state.pop(actor, None)
+            await message.answer("Нет пользователей, подписанных на новости.", reply_markup=kb(BACK))
+            return True
+        token = secrets.token_urlsafe(12)
+        flow.update(planned=planned, token=token, expires=time.monotonic()+600)
+        confirmation = await message.answer(
+            f"Отправить это сообщение до {len(planned)} подписчиков новостей? "
+            "Состав получателей зафиксирован; отписавшиеся будут исключены.",
+            reply_markup=kb([("✅ Отправить", f"admin:send:{token}")], BACK))
+        if state.get(actor) is flow:
+            flow["confirmation_id"] = confirmation.message_id
         return True
 
     help_text = GRANT_HELP if step == "grant" else ROLE_HELP
@@ -551,42 +562,28 @@ async def handle_input(message: Message) -> bool:
             flow["step"] = step
 
 
-async def _accepted_verified_users():
-    rows = await storage._rows("SELECT u.id FROM users u JOIN legal_decisions ld ON ld.user_id=u.id AND ld.version=? AND ld.accepted=1 WHERE u.verified=1", consent.legal.VERSION)
-    return [row[0] for row in rows]
-
-
-async def _broadcast(bot: Bot, chat_id: int, message_id: int) -> None:
-    sent = 0
-    for user_id in await _accepted_verified_users():
-        if not await consent.has_accepted(user_id):
-            continue
-        for _ in range(2):
-            try:
-                await bot.copy_message(user_id, chat_id, message_id)
-                sent += 1
-            except TelegramRetryAfter as error:
-                await asyncio.sleep(error.retry_after)
-                continue
-            except TelegramAPIError:
-                logger.info("Broadcast skipped a user")
-            break
-        await asyncio.sleep(0.05)  # лимит Telegram на массовые сообщения
-    await bot.send_message(chat_id, f"📣 Рассылка готова: доставлено {sent}.", reply_markup=kb(BACK))
-
-
-@router.callback_query(F.data == "admin:send")
+@router.callback_query(F.data.startswith("admin:send:") | (F.data == "admin:send"))
 async def send(call: CallbackQuery, bot: Bot) -> None:
     actor = await _allow(call, owner=True)
     if actor is None:
         return
     flow = state.get(actor, {})
-    message_id = flow.get("message_id") if flow.get("step") == "broadcast_confirm" else None
-    await call.answer()
-    if not message_id or state.get(actor) is not flow:
+    if (flow.get("step") != "broadcast_confirm" or
+            call.data != f"admin:send:{flow.get('token')}" or
+            flow.get("confirmation_id") != call.message.message_id or
+            flow.get("expires", 0) <= time.monotonic() or not flow.get("planned")):
+        await call.answer("Подтверждение устарело. Создайте рассылку заново.", show_alert=True)
         return
     state.pop(actor, None)
-    task = asyncio.create_task(_broadcast(bot, call.message.chat.id, message_id))
-    tasks.add(task)
-    task.add_done_callback(tasks.discard)
-    await call.message.answer("Рассылаю…")
+    planned, message_id = flow["planned"], flow["message_id"]
+    run_id = await campaigns.reserve(actor, "manual", planned)
+    if run_id is None:
+        await call.answer("Другая рассылка ещё выполняется. Создайте рассылку заново.", show_alert=True)
+        return
+
+    async def sender(uid, lang):
+        await bot.copy_message(uid, actor, message_id,
+                               reply_markup=kb([(campaigns.LABELS[lang][1], "campaigns:off")]))
+
+    campaigns.launch(campaigns.run_delivery(bot, actor, run_id, planned, sender))
+    await call.answer("Рассылка запущена")

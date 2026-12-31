@@ -407,7 +407,9 @@ async def require_captcha(handler, event, data):
             reviews.cancel_input(uid)
         if not action.startswith("campaigns:"):
             campaigns.cancel_pending(uid)
-        if not (action == "admin" or action.startswith("admin:")):
+        if (not (action == "admin" or action.startswith("admin:")) or
+                (admin.state.get(uid, {}).get("step") == "broadcast_confirm"
+                 and not (action == "admin:send" or action.startswith("admin:send:")))):
             await admin.reset_state(message)
         safety_center.sessions.cancel_text(uid)
     elif text:
