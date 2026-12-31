@@ -24,6 +24,7 @@ import consent
 from abuse_guard import AbuseGuard
 from captcha_guard import CaptchaGuard
 import main
+import menu_ui
 import payment_store
 import reviews
 import safety_center
@@ -101,6 +102,7 @@ class DispatcherFixture(unittest.IsolatedAsyncioTestCase):
             patch.object(billing, "FREE_DAILY", 30),
             patch.object(main, "bot_username", "offline_antiscam_bot"),
             patch.object(main, "file_ids", {}), patch.object(main, "captcha_state", CaptchaGuard()),
+            patch.object(menu_ui, "screens", OrderedDict()),
             patch.object(main, "recent", OrderedDict()), patch.object(main, "captcha_notices", OrderedDict()),
             patch.object(main, "connections", OrderedDict()), patch.object(main, "premium_notices", OrderedDict()),
             patch.object(main, "traffic_guard", AbuseGuard(clock=count(0, 20).__next__)),
@@ -128,7 +130,7 @@ class DispatcherFixture(unittest.IsolatedAsyncioTestCase):
     def user(self, uid):
         return User(id=uid, is_bot=False, first_name="Test", username=f"test_{uid}", language_code="en")
 
-    async def feed_callback(self, uid, data, *, chat_id=None, message_id=None, inaccessible=False, inline=False):
+    async def feed_callback(self, uid, data, *, chat_id=None, message_id=None, inaccessible=False, inline=False, markup=None):
         self.update_id += 1
         chat_id = uid if chat_id is None else chat_id
         chat = Chat(id=chat_id, type=ChatType.PRIVATE if chat_id > 0 else ChatType.SUPERGROUP)
@@ -138,7 +140,7 @@ class DispatcherFixture(unittest.IsolatedAsyncioTestCase):
         elif inaccessible:
             msg = InaccessibleMessage(chat=chat, message_id=mid)
         else:
-            msg = Message(chat=chat, message_id=mid, date=datetime.now(timezone.utc), from_user=self.session.identity)
+            msg = Message(chat=chat, message_id=mid, date=datetime.now(timezone.utc), from_user=self.session.identity, reply_markup=markup)
         call = CallbackQuery(id=f"offline-cb-{self.update_id}", from_user=self.user(uid), chat_instance="offline-chat",
                              message=msg, inline_message_id="offline-inline" if inline else None, data=data)
         before = len(self.session.calls)

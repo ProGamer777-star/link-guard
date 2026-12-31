@@ -11,6 +11,7 @@ from aiogram.exceptions import TelegramBadRequest
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions, Message
 
 import storage
+import menu_ui
 from texts import legal
 
 router = Router(name="legal-consent")
@@ -232,6 +233,7 @@ async def prompt(message, user_id: int, lang: str, kind=None):
         body, keys = _view(s, kind)
         sent = await message.answer(body, reply_markup=keys, parse_mode="HTML", link_preview_options=NO_PREVIEW)
         sessions.bind(user_id, s, sent.message_id)
+        await menu_ui.displayed(message, sent, disposable=False)
         return sent
     except BaseException:
         if not explicit:

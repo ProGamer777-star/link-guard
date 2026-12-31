@@ -21,6 +21,7 @@ import billing
 import campaigns
 import payment_store
 import storage
+import menu_ui
 
 logger = logging.getLogger(__name__)
 router = Router()
@@ -95,7 +96,7 @@ async def home(call: CallbackQuery) -> None:
         return
     owner = admin_roles.is_owner(actor)
     label = "Владелец" if owner else "Администратор"
-    await call.message.answer(f"🛠 <b>Админ-панель</b> · {label}\nРазовые тарифы: {price}",
+    await menu_ui.answer(call.message, f"🛠 <b>Админ-панель</b> · {label}\nРазовые тарифы: {price}",
                               reply_markup=HOME if owner else DELEGATE_HOME)
 
 
@@ -121,7 +122,7 @@ async def stats(call: CallbackQuery) -> None:
         return
     if not await admin_roles.is_admin(actor):
         return
-    await call.message.answer(text, reply_markup=markup)
+    await menu_ui.answer(call.message, text, reply_markup=markup)
 
 
 @router.callback_query(F.data == "admin:payments")
@@ -137,7 +138,7 @@ async def payments(call: CallbackQuery) -> None:
             rows.append([(f"↩️ Вернуть #{rowid}", f"admin:refund:{rowid}")])
     if len(lines) == 2:
         lines.append("Платежей пока нет.")
-    await call.message.answer("\n".join(lines), reply_markup=kb(*rows, BACK))
+    await menu_ui.answer(call.message, "\n".join(lines), reply_markup=kb(*rows, BACK))
 
 
 @router.callback_query(F.data.regexp(r"^admin:refund:[1-9][0-9]{0,18}$"))
@@ -316,7 +317,7 @@ async def roles(call: CallbackQuery) -> None:
             nav.append(("▶️", f"admin:roles:page:{page + 1}"))
         rows.append(nav)
         lines.append(f"Страница {page}/{page_count}")
-    await call.message.answer("\n".join(lines), reply_markup=kb(*rows, BACK))
+    await menu_ui.answer(call.message, "\n".join(lines), reply_markup=kb(*rows, BACK))
 
 
 @router.callback_query(F.data.in_({"admin:roles:grant", "admin:roles:revoke", "admin:roles:status"}))

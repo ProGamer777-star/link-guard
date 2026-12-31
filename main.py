@@ -35,6 +35,7 @@ import consent
 import branding
 import campaigns
 import history_export
+import menu_ui
 import reviews
 import support_tickets
 import billing
@@ -117,12 +118,13 @@ def asset(path: str):
     return file_ids.get(path) or FSInputFile(ASSETS / path)
 
 
-async def send_picture(send, lang: str, name: str, caption: str, markup=None) -> None:
+async def send_picture(send, lang: str, name: str, caption: str, markup=None):
     """send — message.answer_photo, message.reply_photo или bot.send_photo с chat_id."""
     path = f"{lang}/{name}.jpg"
     sent = await send(photo=asset(path), caption=caption, reply_markup=markup)
     if sent.photo:
         file_ids[path] = sent.photo[-1].file_id
+    return sent
 
 
 async def send_sticker(message: Message, name: str):
@@ -197,6 +199,10 @@ def screen(name: str, lang: str, mode: str = "chat", admin_button: bool = False,
 async def show(message: Message, lang: str, picture: str, caption: str, markup) -> None:
     """Меняет текущее сообщение; если нельзя — присылает новое."""
     path = f"{lang}/{picture}.jpg"
+    if menu_ui.preserve_source(message):
+        sent = await send_picture(message.answer_photo, lang, picture, caption, markup)
+        await menu_ui.displayed(message, sent)
+        return
     try:
         edited = await message.edit_media(
             InputMediaPhoto(media=asset(path), caption=caption, parse_mode=ParseMode.HTML),
@@ -204,13 +210,16 @@ async def show(message: Message, lang: str, picture: str, caption: str, markup) 
     except TelegramBadRequest as error:
         if "message is not modified" in str(error).casefold():
             return  # повторное нажатие не создаёт дубликат экрана
-        await send_picture(message.answer_photo, lang, picture, caption, markup)
+        sent = await send_picture(message.answer_photo, lang, picture, caption, markup)
+        await menu_ui.displayed(message, sent)
         return
     except AttributeError:
-        await send_picture(message.answer_photo, lang, picture, caption, markup)
+        sent = await send_picture(message.answer_photo, lang, picture, caption, markup)
+        await menu_ui.displayed(message, sent)
         return
     if getattr(edited, "photo", None):
         file_ids[path] = edited.photo[-1].file_id
+    await menu_ui.displayed(message, edited)
 
 
 async def screen_for(user_id: int, name: str, lang: str) -> tuple:
@@ -229,7 +238,8 @@ async def screen_for(user_id: int, name: str, lang: str) -> tuple:
 
 async def send_screen(message: Message, name: str, lang: str, user_id: int = 0) -> None:
     # message.chat.id в личке совпадает с id пользователя
-    await send_picture(message.answer_photo, lang, *await screen_for(user_id or message.chat.id, name, lang))
+    sent = await send_picture(message.answer_photo, lang, *await screen_for(user_id or message.chat.id, name, lang))
+    await menu_ui.displayed(message, sent)
 
 
 # ---------- капча ----------
@@ -1008,7 +1018,7 @@ async def on_terms(call: CallbackQuery, lang: str) -> None:
     await call.answer()
     text = terms_text(lang)
     if len(text.encode("utf-16-le")) // 2 > 1024:
-        await call.message.answer(text, reply_markup=back_kb(lang))
+        await menu_ui.answer(call.message, text, reply_markup=back_kb(lang), disposable=False)
     else:
         await show(call.message, lang, "guide", text, back_kb(lang))
 

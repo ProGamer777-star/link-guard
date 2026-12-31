@@ -16,6 +16,7 @@ import billing
 import campaign_runs
 import consent
 import storage
+import menu_ui
 
 router = Router()
 logger = logging.getLogger(__name__)
@@ -128,7 +129,7 @@ async def news(call: CallbackQuery, lang: str):
     if call.data in ("campaigns:on", "campaigns:off"):
         await set_news(uid, call.data.endswith(":on"))
     enabled = await has_news(uid)
-    await call.message.answer(f"<b>{t[2]}</b>\n\n{t[5] if enabled else t[6]}\n{t[3]}",
+    await menu_ui.answer(call.message, f"<b>{t[2]}</b>\n\n{t[5] if enabled else t[6]}\n{t[3]}",
                               reply_markup=_kb([(t[1], "campaigns:off")] if enabled else [(t[4], "campaigns:on")], [(t[7], "screen:settings")]))
 
 
@@ -141,7 +142,7 @@ async def home(call: CallbackQuery):
     rows = [[(f"{name} · {len(keys)}", f"campaigns:category:{key}")] for key,(name,keys) in CATEGORIES.items()]
     rows.append([("История отправок", "campaigns:history")])
     rows.append([("Назад", "admin")])
-    await call.message.answer(f"<b>Рассылки AntiScam</b>\n\n{len(TEMPLATES)} готовых шаблонов с картинками, на четырёх языках. Получат только пользователи, подписавшиеся на новости. Доступно: {len(await recipients())}.\n\nВыберите тему для предпросмотра; без подтверждения ничего не отправится.", reply_markup=_kb(*rows))
+    await menu_ui.answer(call.message, f"<b>Рассылки AntiScam</b>\n\n{len(TEMPLATES)} готовых шаблонов с картинками, на четырёх языках. Получат только пользователи, подписавшиеся на новости. Доступно: {len(await recipients())}.\n\nВыберите тему для предпросмотра; без подтверждения ничего не отправится.", reply_markup=_kb(*rows))
 
 
 @router.callback_query(F.data.startswith("campaigns:category:"))
@@ -155,7 +156,7 @@ async def category(call: CallbackQuery):
     await call.answer()
     name, keys = selected
     rows = [[(TEMPLATES[key][1][0], f"campaigns:preview:{key}")] for key in keys]
-    await call.message.answer(f"<b>Рассылки · {name}</b>\nВыберите шаблон.", reply_markup=_kb(*rows, [("Все темы", "campaigns:home")]))
+    await menu_ui.answer(call.message, f"<b>Рассылки · {name}</b>\nВыберите шаблон.", reply_markup=_kb(*rows, [("Все темы", "campaigns:home")]))
 
 
 @router.callback_query(F.data.startswith("campaigns:preview:"))
@@ -175,7 +176,7 @@ async def preview(call: CallbackQuery):
         markup = _kb([("Назад, нет получателей", "campaigns:home")])
     else:
         markup = _kb([(f"Отправить · до {len(planned)}", f"campaigns:confirm:{token}")],[("Назад, не отправлять","campaigns:home")])
-    sent = await call.message.answer_photo(FSInputFile(picture), caption=f"<b>ПРЕДПРОСМОТР</b> · получателей: {len(planned)}\n\n{caption}", reply_markup=markup)
+    sent = await menu_ui.photo(call.message, FSInputFile(picture), caption=f"<b>ПРЕДПРОСМОТР</b> · получателей: {len(planned)}\n\n{caption}", reply_markup=markup)
     if planned:
         PENDING[uid] = (key, token, time.monotonic()+600, sent.message_id, planned)
 
@@ -197,7 +198,7 @@ async def history(call: CallbackQuery):
                      f"пропущено {skipped}, неясно {unknown}, не начато {planned-started}.")
     if not rows:
         lines.append("Пока нет запусков.")
-    await call.message.answer("\n\n".join(lines), reply_markup=_kb([("Обновить", "campaigns:history")],
+    await menu_ui.answer(call.message, "\n\n".join(lines), reply_markup=_kb([("Обновить", "campaigns:history")],
                                                                   [("Назад", "campaigns:home")]))
 
 

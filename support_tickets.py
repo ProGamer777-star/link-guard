@@ -15,6 +15,7 @@ from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMar
 
 import billing
 import storage
+import menu_ui
 
 router = Router()
 logger = logging.getLogger(__name__)
@@ -506,7 +507,7 @@ async def _answer(message, text, markup=None):
 
 async def _show_home(message, lang):
     t = _t(lang)
-    await _answer(message, t["home"], _kb([(t["new"], "support:new")], [(t["mine"], "support:mine:0")], [(t["menu"], "menu_new")]))
+    await menu_ui.answer(message, t["home"], reply_markup=_kb([(t["new"], "support:new")], [(t["mine"], "support:mine:0")], [(t["menu"], "menu_new")]), parse_mode="HTML", disable_web_page_preview=True)
 
 
 async def _show_list(message, user_id, lang, page=0, owner=False, all_status=False):
@@ -529,7 +530,7 @@ async def _show_list(message, user_id, lang, page=0, owner=False, all_status=Fal
     else:
         rows.append([(t["back"], "support:home")])
     title = t["owner"] if owner else f"<b>{t['mine']}</b>"
-    await _answer(message, title + ("\n\n" + t["empty"] if not items else ""), _kb(*rows))
+    await menu_ui.answer(message, title + ("\n\n" + t["empty"] if not items else ""), reply_markup=_kb(*rows), parse_mode="HTML", disable_web_page_preview=True)
 
 
 async def _show_ticket(message, viewer, ticket_id, lang, owner=False):
@@ -560,7 +561,7 @@ async def _show_ticket(message, viewer, ticket_id, lang, owner=False):
     if owner and ticket.notify_owner_id == viewer and ticket.notify_state in RETRYABLE_DELIVERY:
         rows.append([(t["retry_notify"], f"support:owner_retry_notify:{ticket_id}")])
     rows.append([(t["back"], "support:owner" if owner else "support:mine:0")])
-    await _answer(message, text, _kb(*rows))
+    await menu_ui.answer(message, text, reply_markup=_kb(*rows), disposable=False, parse_mode="HTML", disable_web_page_preview=True)
 
 
 async def _show_history(message, viewer, ticket_id, page, lang, owner=False):
@@ -589,7 +590,7 @@ async def _show_history(message, viewer, ticket_id, page, lang, owner=False):
     text = f"<b>{t['history']}</b> · {t['detail'].format(id=ticket_id)}"
     if not replies:
         text += "\n\n" + t["empty"]
-    await _answer(message, text, _kb(*rows))
+    await menu_ui.answer(message, text, reply_markup=_kb(*rows), parse_mode="HTML", disable_web_page_preview=True)
 
 
 async def _show_reply(message, viewer, reply_id, lang, owner=False):
@@ -607,7 +608,7 @@ async def _show_reply(message, viewer, reply_id, lang, owner=False):
             rows.append([(t["retry"], f"support:owner_retry_reply:{reply.id}")])
     text += "\n\n" + escape(reply.body)
     rows.append([(t["back"], f"support:{'owner_history' if owner else 'history'}:{reply.ticket_id}:0")])
-    await _answer(message, text, _kb(*rows))
+    await menu_ui.answer(message, text, reply_markup=_kb(*rows), disposable=False, parse_mode="HTML", disable_web_page_preview=True)
 
 
 def _action_preview(t, draft):

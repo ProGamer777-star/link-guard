@@ -20,6 +20,7 @@ from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMar
 
 import admin_roles
 import storage
+import menu_ui
 
 MAX_TEXT = 300
 SESSION_TTL = 600
@@ -373,7 +374,7 @@ async def _show_public(message, uid, lang, page=0):
     else:
         lines.append(t["need_paid"])
     rows.append([(t["menu"],"menu_new")])
-    await message.answer("\n".join(lines).strip(),reply_markup=_kb(*rows),parse_mode=ParseMode.HTML)
+    await menu_ui.answer(message, "\n".join(lines).strip(),reply_markup=_kb(*rows),parse_mode=ParseMode.HTML)
 
 
 async def _show_own(message,uid,lang,*,saved=False):
@@ -390,9 +391,10 @@ async def _show_own(message,uid,lang,*,saved=False):
                   t["paid"] if await has_paid(uid) else t["paid_absent"],"",t[f"text_{state}"]])
     if body:
         lines.extend(["",f"<b>{t['existing_text']}</b>",escape(body)])
-    await message.answer("\n".join(lines),reply_markup=_kb(
+    await menu_ui.answer(message,"\n".join(lines),reply_markup=_kb(
         [(t["edit"],"reviews:write")],[(t["delete"],"reviews:delete")],
-        [(t["all_reviews"],"reviews:home"),(t["menu"],"menu_new")]),parse_mode=ParseMode.HTML)
+        [(t["all_reviews"],"reviews:home"),(t["menu"],"menu_new")]),parse_mode=ParseMode.HTML,
+        disposable=not saved)
 
 
 async def _ask_rating(message,uid,lang):
@@ -482,7 +484,7 @@ async def _owner_home(message,lang):
     rows=_owner_tabs(t,counts)
     rows.append([(t["owner_back"],"admin")])
     text=f"<b>{t['owner_title']}</b>\n\n{t['owner_count'].format(total=sum(counts.values()))}\n{t['policy']}"
-    await message.answer(text,reply_markup=_kb(*rows),parse_mode=ParseMode.HTML)
+    await menu_ui.answer(message, text,reply_markup=_kb(*rows),parse_mode=ParseMode.HTML)
 
 
 async def _owner_list(message,lang,status,page):
@@ -523,7 +525,7 @@ async def _owner_list(message,lang,status,page):
         rows.append(nav)
     rows.extend(_owner_tabs(t,counts,current=status))
     rows.append([(t["back"],"reviews:owner"),(t["owner_back"],"admin")])
-    await message.answer("\n".join(lines).strip(),reply_markup=_kb(*rows),parse_mode=ParseMode.HTML)
+    await menu_ui.answer(message, "\n".join(lines).strip(),reply_markup=_kb(*rows),parse_mode=ParseMode.HTML)
 
 
 _TOKEN=r"[A-Za-z0-9_-]{16}"
