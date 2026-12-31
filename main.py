@@ -42,7 +42,7 @@ import payment_store
 from premium_texts import COPY as PREMIUM_TEXTS
 import storage
 import safety_center
-from checker import CheckResult, FileResult, analyze_url, check_file, escape, extract_urls
+from checker import CheckResult, FileResult, analyze_url, check_file, escape, extract_urls, file_has_risk_indicators
 from extras import QRDownloadBuffer, scan_qr, MAX_QR_BYTES, scam_signs
 from texts import QUIZ, TEXTS
 
@@ -72,7 +72,7 @@ CAPTCHA_TYPED = {
 MAX_IMAGE = MAX_QR_BYTES
 QR_GATE = asyncio.Semaphore(2)
 QR_DOWNLOAD_TIMEOUT = 15
-ICONS = {"safe": "🟢", "warning": "🟡", "danger": "🔴"}
+ICONS = {"safe": "🟢", "warning": "🟡", "danger": "🔴", "unknown": "⚪"}
 
 RATE_LIMIT = 8          # проверок в минуту от одного человека
 
@@ -490,8 +490,7 @@ def url_is_suspicious(r: CheckResult) -> bool:
 
 
 def file_is_suspicious(r: FileResult) -> bool:
-    return any(level == "critical" or code in {"archive", "file_visibility", "double_ext", "mime_mismatch"}
-               for level, code, _ in r.flags)
+    return file_has_risk_indicators(r)
 
 
 def build_caption(head: list, reasons: list, tail: list) -> str:
@@ -529,8 +528,10 @@ def format_url_result(r: CheckResult, lang: str) -> str:
 
 def format_file_result(r: FileResult, lang: str) -> str:
     t = TEXTS[lang]
-    head = [f"<b>{t[verdict_of({level for level, _, _ in r.flags})]}</b>",
-            f"<code>{escape(r.name[:100])}</code>"]
+    title = t[verdict_of({level for level, _, _ in r.flags})]
+    if not file_is_suspicious(r) and (r.inspection is None or not r.inspection.complete):
+        title = t["file_flags"]["incomplete_title"]
+    head = [f"<b>{title}</b>", f"<code>{escape(r.name[:100])}</code>"]
     _, size_label, type_label = file_context.LABELS[lang]
     if r.size >= 0:
         head.append(f"{size_label}: {r.size / 1024**2:.2f} MiB ({r.size:,} B)")
@@ -538,6 +539,10 @@ def format_file_result(r: FileResult, lang: str) -> str:
         head.append(f"{type_label}: {escape(file_context.clean_mime(r.mime))}")
     reasons = [reason_line(t, t["file_flags"][code].format(**meta), code) for _, code, meta in r.flags
                if code in t["file_flags"]]
+    if r.inspection is not None and r.inspection.findings:
+        for code, path in r.inspection.findings[:4]:
+            label = t["file_flags"].get("archive_finding_" + code, code)
+            reasons.append(f"• {escape(label)}: <code>{escape(path[:65])}</code>")
     return build_caption(head, reasons, [])
 
 
@@ -616,9 +621,12 @@ async def reports(bot: Bot, message: Message, lang: str):
                 yield (None, False, t["no_qr"], "", None)
     media = message.document or message.video or message.audio or message.voice or message.animation
     if media:
-        result = await check_file(bot, message, VT_KEY)
-        yield (verdict_of({level for level, _, _ in result.flags}), file_is_suspicious(result),
-               format_file_result(result, lang), result.name, result)
+        result = await check_file(bot, message, VT_KEY, inspect_content=is_private(message) and not getattr(message, "business_connection_id", None))
+        suspicious = file_is_suspicious(result)
+        verdict = verdict_of({level for level, _, _ in result.flags})
+        if not suspicious and (result.inspection is None or not result.inspection.complete):
+            verdict = "unknown"
+        yield (verdict, suspicious, format_file_result(result, lang), result.name, result)
     signs = scam_signs(message.text or message.caption)
     if signs:
         yield ("warning", True, build_caption(
@@ -1257,7 +1265,8 @@ async def _process_checks(message: Message, bot: Bot, lang: str, private: bool) 
         if private:
             await storage.add_check(message.from_user.id, target, verdict)
             if first:
-                await send_sticker(message, verdict)
+                if verdict != "unknown":
+                    await send_sticker(message, verdict)
                 first = False
         buttons = markup
         if private and isinstance(result, FileResult) and miniapp_url:
@@ -1268,7 +1277,10 @@ async def _process_checks(message: Message, bot: Bot, lang: str, private: bool) 
         elif private and isinstance(result, CheckResult) and not result.official:
             t = TEXTS[lang]
             buttons = keyboard([(t["btn_details"], f"details:{remember(result, message.from_user.id)}")], [(t["btn_menu"], "menu_new")])
-        await send_picture(message.answer_photo, lang, verdict, text, buttons)
+        if verdict == "unknown":
+            await message.answer(text, reply_markup=buttons)
+        else:
+            await send_picture(message.answer_photo, lang, verdict, text, buttons)
     if progress:
         with suppress(TelegramAPIError):
             await progress.delete()

@@ -32,12 +32,12 @@ class FileHandoff(DispatcherFixture):
               patch.object(main,"send_sticker",AsyncMock(return_value=None)),
               patch.object(file_context,"contexts",file_context.Contexts())):
             await main.dp.feed_update(self.bot,Update(update_id=999,message=event))
-            photos=[x for x in self.session.calls if x.__api_method__=="sendPhoto"]
+            photos=[x for x in self.session.calls if x.__api_method__=="sendMessage" and x.reply_markup is not None and any(b.web_app for row in x.reply_markup.inline_keyboard for b in row)]
             self.assertEqual(len(photos),1)
             buttons=[b for row in photos[0].reply_markup.inline_keyboard for b in row]
             web=[b for b in buttons if b.web_app]
             self.assertEqual(len(web),1)
-            self.assertIn("2048.00",photos[0].caption)
+            self.assertIn("2048.00",photos[0].text)
             parts=urlsplit(web[0].web_app.url)
             self.assertEqual(parts.netloc,"example.test")
             token=parse_qs(parts.query)["file"][0]

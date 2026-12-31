@@ -1,4 +1,4 @@
-# AntiScam · Privacy policy · 2026-12-31.2
+# AntiScam · Privacy policy · 2026-12-31.3
 
 Further information: [Telegram’s privacy policy](https://telegram.org/privacy), [bot platform terms](https://telegram.org/tos/bot-developers) and [data protection rights where the GDPR applies](https://commission.europa.eu/law/law-topic/data-protection/information-individuals_en).
 
@@ -13,7 +13,7 @@ Telegram доставляет боту ваши сообщения, числов
 ### Что уходит наружу и что остаётся в истории
 Бот не открывает присланную страницу. Если адрес подходит для внешней проверки, службы RDAP, URLhaus, urlscan.io и, при наличии ключей, Google Safe Browsing и VirusTotal получают только публичный регистрируемый домен или его корневой адрес. Поддомен, путь, параметры, фрагмент, текст сообщения и Telegram ID не включаются в такой запрос. Изображение с QR не передаётся; распознанная веб-ссылка проверяется по этим же правилам.
 
-У файлов бот проверяет метаданные. Если включена интеграция VirusTotal, подходящий файл может быть загружен из Telegram в память для вычисления SHA-256. В VirusTotal передаётся только этот цифровой отпечаток, а не файл.
+При явной проверке файлов до 20 МиБ бот временно читает байты и содержимое поддерживаемых архивов в памяти, не записывая и не запуская их. В Mini App такие файлы передаются на сервер по HTTPS; у файлов до 4 ГиБ большего размера отпечаток SHA-256 вычисляется на устройстве. Имена прочитанных и подозрительных вложений и краткий отчёт доступны только в личном отчёте до 30 минут. При наличии настройки VirusTotal туда передаётся только SHA-256 исходного файла, не его содержимое и не вложения.
 
 В истории остаётся до 100 последних записей на аккаунт: время, результат и сокращённая цель, например домен или имя файла. В личном чате можно выгрузить историю в JSON или очистить её. Это не удаляет сообщения из Telegram и не стирает платежи, настройки и обращения.
 
@@ -35,7 +35,7 @@ Text submitted to the dedicated scam-message checker and images submitted for QR
 ### External checks and your history
 The bot does not visit the submitted page. For eligible URLs, RDAP services, URLhaus, urlscan.io and, when keys are configured, Google Safe Browsing and VirusTotal receive just the public registrable domain or its root URL. The query excludes subdomains, paths, query strings, fragments, message text and Telegram IDs. The QR image is not shared; decoded web links follow the same rules.
 
-The bot checks file metadata. If the VirusTotal integration is enabled, an eligible file can be downloaded from Telegram into memory to compute its SHA-256 fingerprint. Only that fingerprint is sent to VirusTotal, not the file.
+For an explicit file check up to 20 MiB, the bot temporarily reads bytes and supported archive members in memory, without writing or executing them. The Mini App sends these files over HTTPS; larger files up to 4 GiB are hashed on-device. Names of inspected or suspicious members and a short report are available only in the private report for up to 30 minutes. If VirusTotal is configured, only the original file SHA-256 is sent, not its contents or members.
 
 Scan history holds up to 100 recent entries per account: time, result and a limited target such as a domain or filename. In private chat you can export history as JSON or clear it. This does not erase messages on Telegram, payment records, settings or support tickets.
 
@@ -57,7 +57,7 @@ Telegram передає боту ваші повідомлення, числов
 ### Зовнішні перевірки й історія
 Бот не відкриває надіслану сторінку. Для придатних адрес служби RDAP, URLhaus, urlscan.io і, за наявності ключів, Google Safe Browsing та VirusTotal отримують лише публічний реєстрований домен або його кореневу адресу. Піддомен, шлях, параметри, фрагмент, текст повідомлення та Telegram ID не входять до цього запиту. Зображення з QR не передається; розпізнані вебпосилання перевіряються за тими ж правилами.
 
-Для файлів бот перевіряє метадані. Якщо ввімкнено VirusTotal, придатний файл може бути завантажено з Telegram в оперативну пам’ять для обчислення SHA-256. До VirusTotal надсилається лише цей цифровий відбиток, а не файл.
+Під час явної перевірки файлів до 20 МіБ бот тимчасово читає байти та вкладення підтримуваних архівів у пам’яті без запису чи запуску. Mini App передає такі файли через HTTPS; більші файли до 4 ГіБ хешуються на пристрої. Імена прочитаних і підозрілих вкладень та короткий звіт доступні лише в особистому звіті до 30 хвилин. Якщо налаштовано VirusTotal, туди надсилається лише SHA-256 початкового файлу, не вміст чи вкладення.
 
 В історії зберігається до 100 останніх записів на обліковий запис: час, результат і скорочена ціль, наприклад домен чи ім’я файлу. В особистому чаті історію можна експортувати у JSON чи очистити. Це не видаляє повідомлення в Telegram, платіжні записи, налаштування чи звернення.
 
@@ -79,7 +79,7 @@ El texto enviado al comprobador de mensajes fraudulentos y las imágenes para le
 ### Consultas externas e historial
 El bot no visita la página enviada. Para las direcciones aptas, los servicios RDAP, URLhaus, urlscan.io y, si hay claves configuradas, Google Safe Browsing y VirusTotal reciben solo el dominio público registrable o su URL raíz. La consulta no incluye subdominios, rutas, parámetros, fragmentos, mensajes ni identificadores de Telegram. La imagen QR no se comparte; los enlaces web que contiene se comprueban con las mismas reglas.
 
-El bot comprueba los metadatos de los archivos. Si está activa la integración con VirusTotal, puede descargar desde Telegram un archivo apto a la memoria para calcular su huella SHA-256. Solo se envía la huella a VirusTotal, nunca el archivo.
+En una revisión explícita de archivos de hasta 20 MiB, el bot lee temporalmente los bytes y elementos de comprimidos admitidos en memoria, sin escribirlos ni ejecutarlos. Mini App envía estos archivos por HTTPS; los mayores de hasta 4 GiB se calculan por hash en el dispositivo. Los nombres de elementos revisados o sospechosos y el resumen están disponibles solo en el informe privado hasta 30 minutos. Si VirusTotal está configurado, recibe únicamente el SHA-256 del archivo original, no su contenido ni elementos.
 
 El historial conserva hasta 100 entradas recientes por cuenta: hora, resultado y un dato limitado, como el dominio o nombre de archivo. Puedes exportarlo en formato JSON o borrarlo en el chat privado. Esto no borra mensajes de Telegram, pagos, ajustes ni solicitudes de soporte.
 

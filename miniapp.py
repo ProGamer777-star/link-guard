@@ -45,7 +45,8 @@ INDEX = Path(__file__).parent / "web" / "index.html"
 AUTH_MAX_AGE = 3600
 AUTH_LIMIT = 8192
 JSON_LIMIT = 64 * 1024
-UPLOAD_LIMIT = 10 * 1024 * 1024  # QR and legacy small uploads
+UPLOAD_LIMIT = 10 * 1024 * 1024  # QR images
+FILE_UPLOAD_LIMIT = checker.MAX_DOWNLOAD  # explicit static content inspection
 HASH_FILE_LIMIT = 4 * 1024**3
 HASH_WORKER = INDEX.parent / "sha256-worker.js"
 FUTURE_SKEW = 30
@@ -349,6 +350,13 @@ class MiniApi:
                    "unknown": "Sin indicios claros. La seguridad no está confirmada.",
                    "description": "La evaluación se limita a las señales disponibles. No abras material sospechoso ni introduzcas datos personales."},
         }[lang]
+        if kind == "file" and details is not None and not details.get("risk_indicators"):
+            if (details.get("inspection") or {}).get("complete"):
+                verdict = "safe"
+                messages["safe"] = messages["unknown"]
+            else:
+                verdict = "unknown"
+                messages["unknown"] = TEXTS[lang]["file_flags"]["incomplete_title"]
         # Match chat privacy: dedicated text never enters history; QR raw contents never enter history.
         # Consent may have changed during a long scan; discard its result instead of saving it then.
         await self.ready(actor)
@@ -440,7 +448,7 @@ class MiniApi:
                 context.claimed = True
             else:
                 await self.reserve_quota(actor)
-            checked = await checker.check_file_hash(name, size, mime.lower(), digest, self.vt_key)
+            checked = context.result if context and context.result.inspection is not None else await checker.check_file_hash(name, size, mime.lower(), digest, self.vt_key)
             lang = actor["lang"]
             labels = TEXTS[lang]["file_flags"]
             flags = [{"level": level, "text": labels.get(code, code).format(**meta)}
@@ -450,8 +458,8 @@ class MiniApi:
                     "uk": "SHA-256 обчислено на пристрої; файл не завантажувався. Перевірено метадані й доступну репутацію хешу.",
                     "es": "SHA-256 calculado en tu dispositivo; el archivo no se subió. Se revisaron metadatos y reputación disponible del hash."}[lang]
             flags.append({"level": "info", "text": info})
-            if not checked.vt_stats:
-                flags.append({"level": "warning", "text": {"ru": "Репутация SHA-256 недоступна; проверка ограничена метаданными.",
+            if not checked.vt_stats and checked.inspection is None:
+                flags.append({"level": "info", "text": {"ru": "Репутация SHA-256 недоступна; проверка ограничена метаданными.",
                     "en": "SHA-256 reputation unavailable; only metadata could be evaluated.",
                     "uk": "Репутація SHA-256 недоступна; оцінено лише метадані.",
                     "es": "Reputación SHA-256 no disponible; solo se evaluaron metadatos."}[lang]})
@@ -479,25 +487,39 @@ class MiniApi:
                 raise invalid_request() from None
             if not 1 <= len(name) <= 255 or any(unicodedata.category(c) in {"Cs", "Cc"} for c in name):
                 raise invalid_request()
-            data = await read_body(request, UPLOAD_LIMIT)
-            if not data:
+            data = await read_body(request, FILE_UPLOAD_LIMIT if mode == "file" else UPLOAD_LIMIT)
+            if not data and mode == "qr":
                 raise invalid_request()
-            await self.reserve_quota(actor)
+            context = None
+            if mode == "file" and request.headers.get("X-File-Context"):
+                context = file_context.contexts.get(actor["id"], request.headers["X-File-Context"])
+                if context is None:
+                    raise ApiError(404, "file_context_expired", "Отчёт недоступен. Отправьте файл боту ещё раз.")
+                if not file_context.matches(context, name, len(data), hashlib.sha256(data).hexdigest()):
+                    raise ApiError(400, "file_mismatch", "Файл не совпадает с исходным отчётом.")
+                if context.claimed:
+                    raise ApiError(409, "file_context_used", "Подробная проверка уже начата.")
+                context.claimed = True
+            else:
+                await self.reserve_quota(actor)
             lang = actor["lang"]
             if mode == "file":
-                # Adapter for existing bounded metadata/hash-only file checker. Never write uploaded bytes to disk.
+                # Explicit user upload, bounded temporary memory only.
                 class UploadedFile:
                     async def download(self, _file_id, *, destination):
                         destination.write(data)
                 message = SimpleNamespace(document=SimpleNamespace(file_name=name, file_size=len(data),
                                                                     mime_type=mime, file_id="upload"))
-                checked = await checker.check_file(UploadedFile(), message, self.vt_key)
+                checked = await checker.check_file(UploadedFile(), message, self.vt_key, inspect_content=True)
                 labels = TEXTS[lang]["file_flags"]
                 flags = [{"level": level, "text": labels.get(code, code).format(**meta)}
                          for level, code, meta in checked.flags]
                 # Store only a recognised printable basename, never a path/untrusted raw name.
                 target, _kind = history_export.sanitize_target(name)
-                return await self.result(actor, flags, kind=mode, target=target or TEXTS[lang]["d_unknown"])
+                response = await self.result(actor, flags, kind=mode, target=target or TEXTS[lang]["d_unknown"], details=file_context.describe(checked, lang))
+                if context is not None:
+                    context.result = checked
+                return response
             codes, complete = await asyncio.to_thread(extras.scan_qr, data)
             flags = []
             for code in codes[:3]:
@@ -612,7 +634,7 @@ async def health(_request):
 
 def create_app(bot, token, *, bot_username="AntiScaming22_bot", sb_key="", vt_key="", captcha=None, on_referral=None) -> web.Application:
     api = MiniApi(bot, token, bot_username=bot_username, sb_key=sb_key, vt_key=vt_key, captcha=captcha, on_referral=on_referral)
-    app = web.Application(client_max_size=UPLOAD_LIMIT, middlewares=[secure_response])
+    app = web.Application(client_max_size=FILE_UPLOAD_LIMIT, middlewares=[secure_response])
     app.router.add_get("/", index)
     app.router.add_get("/healthz", health)
     app.router.add_get("/sha256-worker.js", hash_worker)

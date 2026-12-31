@@ -7,3 +7,5 @@ pillow==11.0.0
 zxing-cpp==2.3.0
 aiohttp==3.14.5
 cryptography==50.0.0
+
+libarchive-c==5.3

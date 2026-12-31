@@ -3,7 +3,7 @@
 Never connect to submitted URLs or resolve their hosts. Only fixed reputation
 providers can be queried, with the public registrable domain or its root URL.
 File content is never executed or uploaded: optional VirusTotal lookup uses a
-bounded Telegram download solely to calculate a SHA-256 hash.
+bounded Telegram download for static inspection and a SHA-256 hash.
 """
 import asyncio
 import base64
@@ -11,18 +11,23 @@ import copy
 import hashlib
 import html
 import io
+import json
+import os
+import subprocess
+import sys
 import ipaddress
 import re
 import time
 import unicodedata
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 from typing import Optional
 from urllib.parse import urlsplit
 
 import httpx
 import tldextract
+import archive_scan
 
 TIMEOUT = 8.0
 USER_AGENT = "AntiScamBot/2.0"
@@ -257,7 +262,7 @@ def _flag(result: CheckResult, level: str, code: str, text: str, **meta) -> None
 def _calc_risk(flags: list) -> int:
     # Uncertainty is not evidence of malware and must not inflate a heuristic score.
     weights = {"critical": 50, "warning": 20, "info": 0}
-    return min(sum(weights.get(f.level, 0) for f in flags if f.code not in {"check_incomplete", "official_content", "file_unverified"}), 100)
+    return min(sum(weights.get(f.level, 0) for f in flags if f.code not in {"check_incomplete", "official_content", "file_unverified", "too_big", "download_fail", "archive_unsupported", "archive_unreadable", "archive_encrypted", "scan_limit"}), 100)
 
 
 def _risk_level(score: int) -> str:
@@ -562,6 +567,7 @@ async def analyze_url(url: str, sb_key: str = "", vt_key: str = "") -> CheckResu
 # File metadata and optional hash-only reputation lookup.
 FILE_TIMEOUT = 15.0
 MAX_DOWNLOAD = 20 * 1024 * 1024
+_FILE_GATE = asyncio.Semaphore(2)
 DANGEROUS_EXTS = {
     ".exe", ".scr", ".bat", ".cmd", ".com", ".pif", ".cpl", ".msi", ".msp", ".msix", ".msixbundle", ".appx", ".appxbundle",
     ".ps1", ".psm1", ".psd1", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".wsh", ".hta", ".jar", ".jnlp", ".sct",
@@ -570,7 +576,7 @@ DANGEROUS_EXTS = {
     ".run", ".desktop", ".appimage", ".dll", ".sys", ".drv", ".ocx", ".cab", ".iso", ".img", ".vhd", ".vhdx", ".chm", ".hlp", ".ws", ".mrc", ".msc",
     ".dmg", ".pkg", ".app", ".dylib", ".so", ".deb", ".rpm",
 }
-ARCHIVE_EXTS = {".zip", ".rar", ".7z", ".tar", ".gz", ".bz2", ".xz", ".tgz"}
+ARCHIVE_EXTS = archive_scan.ARCHIVE_SUFFIXES
 MEDIA_EXTS = {".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".svg", ".heic", ".avif", ".mp4", ".mov", ".avi", ".mkv", ".webm", ".mp3", ".wav", ".ogg", ".flac", ".m4a", ".opus"}
 DOC_EXTS = {".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".txt", ".rtf", ".odt", ".csv", ".md", ".html", ".htm", ".mhtml", ".mht"}
 ACTIVE_DOC_EXTS = {".pdf", ".doc", ".xls", ".ppt", ".rtf", ".svg", ".html", ".htm", ".mhtml", ".mht"}
@@ -595,6 +601,7 @@ class FileResult:
     threat_type: Optional[str] = None
     vt_stats: Optional[dict] = None
     downloaded: bool = False
+    inspection: Optional[archive_scan.Inspection] = None
 
 
 class _BoundedBuffer(io.BytesIO):
@@ -638,7 +645,10 @@ async def _vt_hash(client, sha256: str, key: str) -> Optional[dict]:
 
 
 def _finish_file(result: FileResult) -> FileResult:
-    result.flags.append(("warning", "file_unverified", {}))
+    if result.inspection is None or not result.inspection.complete:
+        result.flags.append(("warning", "file_unverified", {}))
+    else:
+        result.flags.append(("info", "static_scan", {}))
     levels = [Flag(level, code, "") for level, code, _ in result.flags]
     result.risk_score = _calc_risk(levels)
     result.risk_level = _risk_level(result.risk_score)
@@ -657,20 +667,20 @@ def _file_metadata(name: str, size: int, mime: str, *, has_name=True) -> FileRes
             or suffix_changed or introduced_separator):
         result.flags.append(("warning", "file_visibility", {}))
     if ext in DANGEROUS_EXTS:
-        result.flags.append(("critical", "bad_ext", {"ext": ext}))
+        result.flags.append(("warning", "bad_ext", {"ext": ext}))
     elif ext in ARCHIVE_EXTS:
-        result.flags.append(("warning", "archive", {}))
+        result.flags.append(("info", "archive", {}))
     elif ext in ACTIVE_DOC_EXTS:
-        result.flags.append(("warning", "active_document", {}))
+        result.flags.append(("info", "active_document", {}))
     elif ext in MEDIA_EXTS:
         result.flags.append(("info", "media", {}))
     elif ext in DOC_EXTS:
         result.flags.append(("info", "doc", {}))
     elif has_name:
-        result.flags.append(("warning", "unknown_ext", {}))
+        result.flags.append(("info", "unknown_ext", {}))
     suffixes = PurePosixPath(normalized).suffixes
     if len(suffixes) > 1 and ext in DANGEROUS_EXTS and any(s in MEDIA_EXTS | DOC_EXTS for s in suffixes[:-1]):
-        result.flags.append(("warning", "double_ext", {}))
+        result.flags.append(("critical", "double_ext", {}))
     if _mime_mismatch(ext, mime):
         result.flags.append(("warning", "mime_mismatch", {}))
     return result
@@ -703,7 +713,45 @@ async def check_file_hash(name: str, size: int, mime: str, sha256: str, vt_key: 
     return _finish_file(result)
 
 
-async def check_file(bot, message, vt_key: str = "") -> FileResult:
+def _classify_member(name):
+    return [code for level, code, _ in _file_metadata(name, 0, "").flags
+            if level in {"warning", "critical"}]
+
+
+def file_has_risk_indicators(result):
+    return any(level == "critical" or code in {"bad_ext", "file_visibility", "double_ext", "mime_mismatch", "vt_file"}
+               or code.startswith("archive_finding_") for level, code, _ in result.flags)
+
+
+def inspect_file_bytes(result, data):
+    # Do not let a native decompressor hold the event loop or crash the bot.
+    # The worker does not need bot tokens, database credentials or network keys.
+    try:
+        completed = subprocess.run([sys.executable, str(Path(__file__).with_name("archive_worker.py")), result.name[:255]],
+            input=data, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=10,
+            env={"PATH": os.defpath, "LANG": "C.UTF-8", "PYTHONIOENCODING": "utf-8"}, check=True)
+        raw = json.loads(completed.stdout)
+        raw["issues"] = set(raw["issues"])
+        raw["finding_codes"] = set(raw["finding_codes"])
+        report = archive_scan.Inspection(**raw)
+    except (subprocess.SubprocessError, OSError, ValueError, TypeError, KeyError):
+        report = archive_scan.Inspection()
+        report.issue("scan_limit")
+    result.inspection = report
+    result.flags = [flag for flag in result.flags if flag[1] != "archive"]
+    if report.archives:
+        result.flags.append(("info", "archive_summary", {"files": report.files, "archives": report.archives, "skipped": report.skipped}))
+    for issue in sorted(report.issues):
+        result.flags.append(("warning", issue, {}))
+    # Aggregate by code. Names are included only in the private detailed report.
+    for code in sorted(report.finding_codes):
+        severity = "critical" if code in {"test_signature", "double_ext", "archive_path"} else "warning"
+        result.flags.append((severity, "archive_finding_" + code, {}))
+    if report.finding_count > len(report.findings):
+        result.flags.append(("warning", "findings_truncated", {}))
+
+
+async def check_file(bot, message, vt_key: str = "", *, inspect_content: bool = False) -> FileResult:
     doc = next((getattr(message, field, None) for field in ("document", "video", "audio", "voice", "animation") if getattr(message, field, None)), None)
     if not doc:
         return _finish_file(FileResult(name=""))
@@ -714,16 +762,26 @@ async def check_file(bot, message, vt_key: str = "") -> FileResult:
     result = _file_metadata(name, size, mime, has_name=bool(getattr(doc, "file_name", None)))
     if size > MAX_DOWNLOAD:
         result.flags.append(("warning", "too_big", {}))
-    elif vt_key:
-        # Hash only when configured. Bound downloads by actual bytes, not just remote metadata.
+    elif vt_key or inspect_content:
+        # Explicit private checks inspect contents; passive checks stay metadata/hash-only.
         try:
-            with _BoundedBuffer() as buf:
-                await asyncio.wait_for(bot.download(doc.file_id, destination=buf), timeout=FILE_TIMEOUT)
-                data = buf.getvalue()
-                if len(data) > MAX_DOWNLOAD or (advertised_size is not None and size and len(data) != size):
-                    raise ValueError("File size differs from limit or metadata")
-                result.sha256 = hashlib.sha256(data).hexdigest()
-                result.downloaded = True
+            async with _FILE_GATE:
+                with _BoundedBuffer() as buf:
+                    await asyncio.wait_for(bot.download(doc.file_id, destination=buf), timeout=FILE_TIMEOUT)
+                    data = buf.getvalue()
+                    if len(data) > MAX_DOWNLOAD or (advertised_size is not None and size and len(data) != size):
+                        raise ValueError("File size differs from limit or metadata")
+                    result.sha256 = hashlib.sha256(data).hexdigest()
+                    result.downloaded = True
+                    if inspect_content:
+                        # Shield only the bounded worker; on cancellation hold the gate
+                        # until it finishes so repeated cancellations cannot build a queue.
+                        task = asyncio.create_task(asyncio.to_thread(inspect_file_bytes, result, data))
+                        try:
+                            await asyncio.shield(task)
+                        except asyncio.CancelledError:
+                            await task
+                            raise
         except Exception:
             result.flags.append(("warning", "download_fail", {}))
         await _apply_file_hash_reputation(result, vt_key)

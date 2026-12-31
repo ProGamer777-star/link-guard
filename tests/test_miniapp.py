@@ -259,6 +259,30 @@ class MiniApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("local secret",json.dumps(data))
         self.assertEqual(await storage.used_today(ALICE),2)
 
+    async def test_upload_archive_reads_members_and_preserves_owned_followup(self):
+        import io, zipfile, file_context
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as z:
+            z.writestr("hello.txt", "ordinary text")
+            z.writestr("data.csv", "a,b")
+        payload = buf.getvalue()
+        headers = {"X-Scan-Type":"file","X-File-Name":"sample.zip","X-File-Mime":"application/zip","Content-Type":"application/octet-stream"}
+        with patch.object(file_context,"contexts",file_context.Contexts()):
+            token=file_context.contexts.put(ALICE, checker.FileResult(name="sample.zip",size=len(payload),ext=".zip",sha256=hashlib.sha256(payload).hexdigest()))
+            headers["X-File-Context"]=token
+            await consent.record_decision(BOB,True)
+            resp,_=await self.request("/api/upload",BOB,headers=headers,data=payload)
+            self.assertEqual(resp.status,404)
+            resp,data=await self.request("/api/upload",headers=headers,data=payload)
+            self.assertEqual(resp.status,200)
+            self.assertEqual(data["verdict"],"safe")
+            self.assertTrue(data["file"]["inspection"]["complete"])
+            self.assertEqual(data["file"]["inspection"]["files"],2)
+            self.assertEqual(await storage.used_today(ALICE),0)
+            self.assertNotIn("ordinary text",json.dumps(data))
+            resp,_=await self.request("/api/upload",headers=headers,data=payload)
+            self.assertEqual(resp.status,409)
+
     async def test_clear_requires_explicit_true_and_never_touches_other_account(self):
         await storage.add_check(ALICE,"example.test","warning")
         await storage.add_check(BOB,"example.test","danger")
@@ -275,7 +299,8 @@ class MiniApiTests(unittest.IsolatedAsyncioTestCase):
         body = {"name":"archive.zip","size":miniapp.HASH_FILE_LIMIT,"mime":"application/zip","sha256":digest}
         resp,data = await self.request("/api/file/hash",json=body)
         self.assertEqual(resp.status,200)
-        self.assertEqual(data["verdict"],"warning")
+        self.assertEqual(data["verdict"],"unknown")
+        self.assertIn("неполная",data["title"].lower())
         self.assertEqual(await storage.used_today(ALICE),1)
         self.assertEqual((await storage.history(ALICE))[1][0][0],"archive.zip")
         self.assertEqual(data["file"]["sha256"],digest)
