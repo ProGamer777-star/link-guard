@@ -28,6 +28,49 @@ class CaptchaGuardTests(unittest.TestCase):
         index = c.options.index(c.code)
         return self.g.check(uid, mid, c.callback(index if correct else (index + 1) % len(c.options)))
 
+    def test_web_and_chat_share_a_single_challenge_and_failure_window(self):
+        chat = self.issue_bound()
+        web = self.g.issue(99, web=True).challenge
+        self.assertEqual((web.token, web.code), (chat.token, chat.code))
+        self.assertTrue(self.g.bind_web(99, web.token, b"synthetic-image"))
+        self.assertEqual(self.g.web_picture(99), (web.token, b"synthetic-image"))
+        self.assertIsNone(self.g.web_picture(100))
+        self.assertEqual(self.g.check_web(100, web.token, web.code).status, "stale")
+        self.assertEqual(self.g.check_web(99, web.token, web.code).status, "passed")
+        self.assertEqual(self.g.check_text(99, chat.code).status, "stale")
+        self.assertIsNone(self.g.web_picture(99))
+        web = self.g.issue(99, web=True).challenge
+        self.assertTrue(self.g.bind_web(99, web.token, b"synthetic-image"))
+        chat = self.g.issue(99).challenge
+        self.assertEqual(chat.token, web.token)
+        self.assertTrue(self.g.bind_message(99, chat.token, 111))
+        self.assertEqual(self.g.check_text(99, chat.code).status, "passed")
+        self.assertEqual(self.g.check_web(99, web.token, web.code).status, "stale")
+
+    def test_wrong_attempts_in_both_channels_share_cooldown(self):
+        chat = self.issue_bound()
+        web = self.g.issue(99, web=True).challenge
+        self.assertTrue(self.g.bind_web(99, web.token, b"picture"))
+        self.assertEqual(self.g.check_web(99, web.token, "00000").status, "wrong")
+        chat = self.issue_bound(mid=112)
+        self.assertEqual(self.g.check_text(99, "00000").status, "wrong")
+        web = self.g.issue(99, web=True).challenge
+        self.assertTrue(self.g.bind_web(99, web.token, b"picture"))
+        self.assertEqual(self.g.check_web(99, web.token, "00000").status, "cooldown")
+        self.assertEqual(self.g.issue(99).status, "cooldown")
+        self.assertEqual(self.g.issue(99, web=True).status, "cooldown")
+
+    def test_web_image_reuse_and_unsent_channel_abort(self):
+        web = self.g.issue(99, web=True).challenge
+        self.assertFalse(self.g.bind_web(99, "wrong", b"picture"))
+        self.assertEqual(self.g.check_web(99, web.token, web.code).status, "stale")
+        self.assertTrue(self.g.bind_web(99, web.token, b"picture"))
+        self.assertEqual(self.g.issue(99, web=True).status, "active")
+        self.assertEqual(self.g.web_picture(99), (web.token, b"picture"))
+        chat = self.g.issue(99).challenge
+        self.assertTrue(self.g.abort(99, chat.token))
+        self.assertEqual(self.g.check_web(99, web.token, web.code).status, "passed")
+
     def test_six_unique_legible_labels_with_short_opaque_callbacks(self):
         c = self.issue_bound()
         self.assertEqual(len(set(c.options)), 6)

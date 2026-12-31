@@ -26,6 +26,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 import admin_roles
 from abuse_guard import AbuseGuard, LaneLimits, Limit
+from captcha_guard import CaptchaGuard, captcha_image
 import billing
 import campaigns
 import checker
@@ -173,7 +174,7 @@ async def secure_response(request, handler):
 
 
 class MiniApi:
-    def __init__(self, bot, token: str, *, bot_username: str, sb_key: str, vt_key: str):
+    def __init__(self, bot, token: str, *, bot_username: str, sb_key: str, vt_key: str, captcha=None, on_referral=None):
         if not token:
             raise ValueError("Bot token required")
         if not isinstance(bot_username, str) or not _USER_NAME.fullmatch(bot_username):
@@ -181,6 +182,8 @@ class MiniApi:
         self.bot, self.token = bot, token
         self.bot_link = f"https://t.me/{bot_username}"
         self.sb_key, self.vt_key = sb_key, vt_key
+        self.captcha = captcha if captcha is not None else CaptchaGuard()
+        self.on_referral = on_referral
         # Independent bounded lanes keep web bursts from exhausting the bot's own update slots.
         self.guard = AbuseGuard()
         # One anonymous/global budget per lane, not keyed to IP or caller-supplied forwarding
@@ -265,6 +268,63 @@ class MiniApi:
                                      for m in billing.TERMS if billing.plan_available(m)],
                               settings=await self.settings(uid), is_admin=await admin_roles.is_admin(uid))
             return web.json_response(result)
+
+    async def issue_captcha(self, request):
+        actor = self.actor(request)
+        with self.admit(actor, "control"):
+            await json_body(request, set())
+            verified, accepted = await self.status(actor)
+            if not accepted:
+                raise ApiError(403, "onboarding_required", "Сначала прими документы в Telegram.")
+            if verified:
+                return web.json_response({"verified": True})
+            uid = actor["id"]
+            issued = self.captcha.issue(uid, web=True)
+            if issued.status == "issued":
+                challenge = issued.challenge
+                try:
+                    image = await asyncio.to_thread(captcha_image, challenge.code)
+                    if not self.captcha.bind_web(uid, challenge.token, image):
+                        raise ApiError(409, "captcha_expired", "Проверка устарела. Обнови картинку.")
+                except BaseException:
+                    self.captcha.abort(uid, challenge.token, web=True)
+                    raise
+            picture = self.captcha.web_picture(uid)
+            if picture is None:
+                seconds = 1 if issued.status == "active" else max(issued.retry_after, 1)
+                raise ApiError(429, "captcha_wait", f"Подожди {seconds} сек. и обнови картинку.", retry_after=seconds)
+            token, image = picture
+            return web.json_response({"verified": False, "challenge": token,
+                                      "image": base64.b64encode(image).decode("ascii")})
+
+    async def verify_captcha(self, request):
+        actor = self.actor(request)
+        with self.admit(actor, "control"):
+            data = await json_body(request, {"challenge", "answer"})
+            token, answer = data["challenge"], data["answer"]
+            if (not isinstance(token, str) or not re.fullmatch(r"[A-Za-z0-9_-]{16}", token)
+                    or not isinstance(answer, str) or len(answer) > 5):
+                raise invalid_request()
+            verified, accepted = await self.status(actor)
+            if not accepted:
+                raise ApiError(403, "onboarding_required", "Сначала прими документы в Telegram.")
+            if verified:
+                return web.json_response({"verified": True})
+            uid = actor["id"]
+            result = self.captcha.check_web(uid, token, answer)
+            if result.status == "passed":
+                # Both interfaces use the same durable transaction; referral awards remain idempotent.
+                if not await consent.has_accepted(uid):
+                    raise ApiError(403, "onboarding_required", "Сначала прими документы в Telegram.")
+                referral = await storage.confirm_user_with_referral(uid)
+                if self.on_referral is not None and referral is not None:
+                    try:
+                        await self.on_referral(self.bot, referral)
+                    except Exception:
+                        logger.warning("Mini App referral notification failed")
+                return web.json_response({"verified": True})
+            return web.json_response({"verified": False, "status": result.status,
+                                      "retry_after": result.retry_after})
 
     async def reserve_quota(self, actor):
         if not await billing.take_check(actor["id"]):
@@ -550,13 +610,15 @@ async def health(_request):
     return web.json_response({"status": "ok"})
 
 
-def create_app(bot, token, *, bot_username="AntiScaming22_bot", sb_key="", vt_key="") -> web.Application:
-    api = MiniApi(bot, token, bot_username=bot_username, sb_key=sb_key, vt_key=vt_key)
+def create_app(bot, token, *, bot_username="AntiScaming22_bot", sb_key="", vt_key="", captcha=None, on_referral=None) -> web.Application:
+    api = MiniApi(bot, token, bot_username=bot_username, sb_key=sb_key, vt_key=vt_key, captcha=captcha, on_referral=on_referral)
     app = web.Application(client_max_size=UPLOAD_LIMIT, middlewares=[secure_response])
     app.router.add_get("/", index)
     app.router.add_get("/healthz", health)
     app.router.add_get("/sha256-worker.js", hash_worker)
     app.router.add_post("/api/session", api.session)
+    app.router.add_post("/api/captcha/issue", api.issue_captcha)
+    app.router.add_post("/api/captcha/verify", api.verify_captcha)
     app.router.add_post("/api/check", api.check)
     app.router.add_post("/api/upload", api.upload)
     app.router.add_post("/api/file/hash", api.check_file_hash)
@@ -567,8 +629,8 @@ def create_app(bot, token, *, bot_username="AntiScaming22_bot", sb_key="", vt_ke
     return app
 
 
-async def start_miniapp(bot, token, host="0.0.0.0", port=8080, *, bot_username="AntiScaming22_bot", sb_key="", vt_key="") -> web.AppRunner:
-    runner = web.AppRunner(create_app(bot, token, bot_username=bot_username, sb_key=sb_key, vt_key=vt_key),
+async def start_miniapp(bot, token, host="0.0.0.0", port=8080, *, bot_username="AntiScaming22_bot", sb_key="", vt_key="", captcha=None, on_referral=None) -> web.AppRunner:
+    runner = web.AppRunner(create_app(bot, token, bot_username=bot_username, sb_key=sb_key, vt_key=vt_key, captcha=captcha, on_referral=on_referral),
                            access_log=None, shutdown_timeout=2, auto_decompress=False, max_field_size=AUTH_LIMIT + 16)
     try:
         await runner.setup()

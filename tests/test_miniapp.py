@@ -102,6 +102,47 @@ class MiniApiTests(unittest.IsolatedAsyncioTestCase):
         resp=await self.client.post(path,headers=headers,**kwargs)
         return resp,await resp.json()
 
+    async def test_web_captcha_requires_consent_and_verifies_same_account_once(self):
+        uid = 333
+        unauth = await self.client.post("/api/captcha/issue",json={})
+        self.assertEqual(unauth.status,401)
+        resp,_ = await self.request("/api/captcha/issue",uid=uid,json={})
+        self.assertEqual(resp.status,403)
+        await consent.record_decision(uid,True)
+        rendered=[]
+        def render(code):
+            rendered.append(code)
+            return b"synthetic-png"
+        with patch.object(miniapp,"captcha_image",side_effect=render):
+            resp,challenge=await self.request("/api/captcha/issue",uid=uid,json={})
+            self.assertEqual(resp.status,200)
+            self.assertEqual(set(challenge),{"verified","challenge","image"})
+            self.assertFalse(challenge["verified"])
+            self.assertEqual(len(rendered),1)
+            resp,second=await self.request("/api/captcha/issue",uid=uid,json={})
+            self.assertEqual(challenge,second)
+            self.assertEqual(len(rendered),1)
+        token=challenge["challenge"]
+        resp,result=await self.request("/api/captcha/verify",uid=ALICE,json={"challenge":token,"answer":rendered[0]})
+        self.assertEqual(resp.status,200)
+        # Another account was already verified and cannot consume this user's challenge.
+        self.assertTrue(result["verified"])
+        self.assertFalse((await storage.get_user(uid))[0])
+        other=444
+        await consent.record_decision(other,True)
+        resp,result=await self.request("/api/captcha/verify",uid=other,json={"challenge":token,"answer":rendered[0]})
+        self.assertEqual(result["status"],"stale")
+        self.assertFalse((await storage.get_user(other))[0])
+        resp,result=await self.request("/api/captcha/verify",uid=uid,json={"challenge":token,"answer":rendered[0]})
+        self.assertEqual(resp.status,200)
+        self.assertTrue(result["verified"])
+        self.assertTrue((await storage.get_user(uid))[0])
+        resp,result=await self.request("/api/captcha/issue",uid=uid,json={})
+        self.assertEqual(result,{"verified":True})
+        resp,result=await self.request("/api/session",uid=uid,json={})
+        self.assertTrue(result["verified"])
+        self.assertIsNotNone(result["account"])
+
     async def test_health_and_no_auth_session(self):
         health=await self.client.get("/healthz")
         self.assertEqual(await health.json(),{"status":"ok"})

@@ -1,9 +1,7 @@
 """AntiScam — Telegram-бот против фишинга и мошенничества. Запуск: python main.py"""
 import asyncio
-import io
 import logging
 import os
-import random
 import secrets
 import time
 from collections import OrderedDict, deque
@@ -24,14 +22,13 @@ from aiogram.types import (
     LabeledPrice, MenuButtonWebApp, Message, PreCheckoutQuery, Update, WebAppInfo,
 )
 from dotenv import load_dotenv
-from PIL import Image, ImageDraw, ImageFont
 
 load_dotenv()  # до импорта модулей, читающих переменные
 
 import admin
 import admin_roles
 from abuse_guard import AbuseGuard
-from captcha_guard import CaptchaGuard
+from captcha_guard import CaptchaGuard, captcha_image
 import consent
 import branding
 import campaigns
@@ -272,30 +269,6 @@ async def send_screen(message: Message, name: str, lang: str, user_id: int = 0) 
 
 
 # ---------- капча ----------
-
-def captcha_image(code: str) -> bytes:
-    rnd = random.SystemRandom()
-    img = Image.new("RGB", (640, 320), (17, 24, 52))
-    draw = ImageDraw.Draw(img)
-
-    def color():
-        return tuple(rnd.randint(90, 255) for _ in range(3))
-
-    for _ in range(900):
-        x, y = rnd.randrange(640), rnd.randrange(320)
-        draw.ellipse((x, y, x + 3, y + 3), fill=color())
-    font = ImageFont.load_default(size=110)
-    for i, char in enumerate(code):
-        glyph = Image.new("RGBA", (150, 150))
-        ImageDraw.Draw(glyph).text((75, 75), char, font=font, fill=color(), anchor="mm")
-        glyph = glyph.rotate(rnd.randint(-28, 28), resample=Image.BICUBIC)
-        img.paste(glyph, (20 + i * 112 + rnd.randint(-8, 8), rnd.randint(55, 115)), glyph)
-    for _ in range(7):
-        draw.line([(rnd.randrange(640), rnd.randrange(320)) for _ in range(2)], fill=color(), width=3)
-    buf = io.BytesIO()
-    img.save(buf, "PNG")
-    return buf.getvalue()
-
 
 async def captcha_feedback(message: Message, user_id: int, text: str, *, force=False) -> None:
     now = time.monotonic()
@@ -1495,7 +1468,8 @@ async def main() -> None:
             port = int(os.getenv("PORT", "8080"))
             if not 1 <= port <= 65535:
                 raise ValueError("Invalid web port")
-            runner = await start_miniapp(bot, BOT_TOKEN, port=port, bot_username=bot_username, sb_key=SB_KEY, vt_key=VT_KEY)
+            runner = await start_miniapp(bot, BOT_TOKEN, port=port, bot_username=bot_username, sb_key=SB_KEY, vt_key=VT_KEY,
+                                         captcha=captcha_state, on_referral=notify_referrer)
             miniapp_url = configured_miniapp_url()
             logger.info("AntiScam Mini App HTTP listener started on port %d", port)
         except Exception as error:
