@@ -311,9 +311,11 @@ class CampaignAndBrandingIntegration(TemporaryDatabase):
         await campaigns.set_news(ALICE, False)
         self.assertEqual(await campaigns.recipients(), [])
 
+        await campaigns.set_news(ALICE, True)
+
         def callback(user, data):
-            msg = SimpleNamespace(chat=SimpleNamespace(type=ChatType.PRIVATE, id=user),
-                                  answer_photo=AsyncMock(), answer=AsyncMock())
+            msg = SimpleNamespace(chat=SimpleNamespace(type=ChatType.PRIVATE, id=user), message_id=77,
+                                  answer_photo=AsyncMock(return_value=SimpleNamespace(message_id=77)), answer=AsyncMock())
             return SimpleNamespace(message=msg, from_user=SimpleNamespace(id=user), data=data, answer=AsyncMock())
 
         campaigns.PENDING.clear()

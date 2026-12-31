@@ -21,7 +21,7 @@ COPY = {
         "scam_none": "<b>Явные признаки не найдены</b>\n\nПо известным шаблонам не обнаружено совпадений.",
         "scam_caution": "Это не доказательство безопасности или мошенничества. Не сообщайте пароли и коды и уточняйте просьбы о деньгах по независимому каналу.",
         "scam_unknown": "Обнаружен дополнительный подозрительный признак.",
-        "privacy": "<b>Конфиденциальность</b>\n\nВ базе бота хранятся ID, наблюдаемое имя пользователя, язык, настройки, счётчик проверок, история доменов/имён файлов, сведения о приглашениях, подписке и платежах. Текст сообщений в истории не хранится.\n\nДля проверки адресов могут использоваться внешние базы угроз; им передаётся только допустимый домен без пути и приватных параметров. Файлы оцениваются по метаданным; при подключённом VirusTotal может передаваться только SHA-256 файла, не сам файл.\n\nВы можете удалить историю проверок. Это не удалит сообщения из Telegram, настройки, лимит или сведения о покупках.\n\nПодтверждённые обращения в поддержку и ответы хранятся отдельно и доступны владельцу. Анонимные отзывы о Premium с согласия автора могут быть видны в боте. Выбор получения новостей сохраняется.",
+        "privacy": "<b>Конфиденциальность</b>\n\nВ базе бота хранятся ID, наблюдаемое имя пользователя, язык, настройки, счётчик проверок, история доменов/имён файлов, сведения о приглашениях, подписке и платежах. Текст сообщений в истории не хранится.\n\nДля проверки адресов могут использоваться внешние базы угроз; им передаётся только допустимый домен без пути и приватных параметров. Файлы оцениваются по метаданным; при подключённом VirusTotal может передаваться только SHA-256 файла, не сам файл.\n\nИстория: до 100 последних записей. Скачайте JSON с очищенными доменами/именами файлов, результатом и датой UTC. Файл создаётся в памяти. Удаление истории не затронет покупки, настройки, лимит или доставленные файлы и сообщения Telegram.\n\nПодтверждённые обращения в поддержку и ответы хранятся отдельно и доступны владельцу. Анонимные отзывы о Premium с согласия автора могут быть видны в боте. Выбор получения новостей сохраняется.",
         "erase_prompt": "<b>Удалить историю проверок?</b>\n\nБудут удалены записи проверок из базы AntiScam только вашего аккаунта. Подписка, платежи, настройки и дневной лимит не изменятся. Сообщения в Telegram также останутся.\n\nДействие нельзя отменить. Подтвердите удаление ниже (кнопка действует 5 минут).",
         "erase_done": "История проверок удалена. Остальные данные не изменены.",
         "erase_cancel": "Удаление отменено. История сохранена.",
@@ -102,7 +102,27 @@ COPY = {
         },
         "btn_news": "Новости / уведомления",
         "btn_support": "Поддержка",
-        "btn_reviews": "Отзывы о Premium"
+        "btn_reviews": "Отзывы о Premium",
+        "btn_history_export": "Скачать JSON",
+        "export_verify": "Сначала подтвердите аккаунт через /start.",
+        "export_caption": "<b>История проверок (JSON)</b>\nЗаписей: {count} · скрытых имён: {redacted}.\nДаты указаны в UTC. Неоднозначные старые значения скрыты. Бот создаёт файл в памяти и не хранит отдельную копию. В файле нет текста сообщений, платежей или данных других пользователей.",
+        "export_verdicts": {
+            "safe": "Явных угроз не найдено",
+            "warning": "Осторожно / неполная проверка",
+            "danger": "Опасно",
+            "unknown": "Нет данных"
+        },
+        "history_summary": "Сохранено: {total} · показано: {shown}",
+        "history_target_labels": {
+            "host": "Домен/адрес",
+            "file": "Имя файла",
+            "host_or_file": "Домен или имя файла",
+            "qr": "QR-код",
+            "qr_login": "QR-код входа в Telegram",
+            "message_indicator": "Признаки мошенничества в сообщении",
+            "unavailable": "Имя не сохранено",
+            "redacted": "Имя скрыто"
+        }
     },
     "en": {
         "btn_safety": "Safety Center",
@@ -124,7 +144,7 @@ COPY = {
         "scam_none": "<b>No obvious indicators found</b>\n\nNo known patterns matched.",
         "scam_caution": "This is not proof of fraud or safety. Never share passwords or codes; verify money requests via an independent channel.",
         "scam_unknown": "An additional suspicious indicator was found.",
-        "privacy": "<b>Privacy</b>\n\nThe bot's database stores your ID, observed username, language, settings, check counts, domain/file-name history, referrals, subscription and payment records. Message text is not stored in history.\n\nAddress checks may use external threat databases; only an eligible domain without a path or private parameters is shared. Files are assessed using metadata; if VirusTotal is connected, only the file's SHA-256 fingerprint may be sent, not the file.\n\nYou can erase check history. This does not erase Telegram messages, settings, allowance or payment records.\n\nConfirmed support requests and replies are kept separately for the owner. Consented anonymous Premium reviews may be visible within the bot. Your news preference is stored.",
+        "privacy": "<b>Privacy</b>\n\nThe bot's database stores your ID, observed username, language, settings, check counts, domain/file-name history, referrals, subscription and payment records. Message text is not stored in history.\n\nAddress checks may use external threat databases; only an eligible domain without a path or private parameters is shared. Files are assessed using metadata; if VirusTotal is connected, only the file's SHA-256 fingerprint may be sent, not the file.\n\nHistory: up to 100 recent records. Export JSON with cleaned domains/file names, results and UTC timestamps. The file is created in memory. Erasing history does not affect purchases, settings, allowance or delivered Telegram messages and files.\n\nConfirmed support requests and replies are kept separately for the owner. Consented anonymous Premium reviews may be visible within the bot. Your news preference is stored.",
         "erase_prompt": "<b>Erase check history?</b>\n\nOnly your account's check records will be erased from AntiScam's database. Your subscription, payment records, settings and daily allowance will not change. Telegram messages will remain.\n\nThis cannot be undone. Confirm below; the button expires in 5 minutes.",
         "erase_done": "Check history erased. Other data is unchanged.",
         "erase_cancel": "Erasure cancelled. History was kept.",
@@ -205,7 +225,27 @@ COPY = {
         },
         "btn_news": "News and alerts",
         "btn_support": "Support",
-        "btn_reviews": "Premium reviews"
+        "btn_reviews": "Premium reviews",
+        "btn_history_export": "Export JSON",
+        "export_verify": "Verify your account with /start first.",
+        "export_caption": "<b>Check history (JSON)</b>\nRecords: {count} · redacted target names: {redacted}.\nTimestamps are UTC. Ambiguous old targets are omitted. The bot creates the file in memory without keeping a separate copy. The file contains no message text, payments or other users’ data.",
+        "export_verdicts": {
+            "safe": "No obvious threats found",
+            "warning": "Caution / incomplete check",
+            "danger": "Dangerous",
+            "unknown": "No data"
+        },
+        "history_summary": "Stored: {total} · shown: {shown}",
+        "history_target_labels": {
+            "host": "Domain/address",
+            "file": "File name",
+            "host_or_file": "Domain or file name",
+            "qr": "QR code",
+            "qr_login": "Telegram sign-in QR code",
+            "message_indicator": "Scam indicators in a message",
+            "unavailable": "Name not saved",
+            "redacted": "Name redacted"
+        }
     },
     "uk": {
         "btn_safety": "Центр безпеки",
@@ -227,7 +267,7 @@ COPY = {
         "scam_none": "<b>Явних ознак не знайдено</b>\n\nЗбігів із відомими шаблонами не виявлено.",
         "scam_caution": "Це не доказ безпеки чи шахрайства. Не повідомляйте паролі та коди, а прохання про гроші перевіряйте іншим способом.",
         "scam_unknown": "Виявлено додаткову підозрілу ознаку.",
-        "privacy": "<b>Конфіденційність</b>\n\nУ базі бота зберігаються ID, зафіксоване ім’я користувача, мова, налаштування, кількість перевірок, історія доменів/назв файлів, запрошення, підписка та платежі. Текст повідомлень в історії не зберігається.\n\nДля перевірки адрес можуть застосовуватися зовнішні бази загроз; їм передається лише допустимий домен без шляху та приватних параметрів. Файли оцінюються за метаданими; за підключеного VirusTotal може передаватися лише відбиток SHA-256 файлу, не сам файл.\n\nВи можете видалити історію перевірок. Це не видалить повідомлення в Telegram, налаштування, ліміт чи записи про покупки.\n\nПідтверджені звернення й відповіді підтримки зберігаються окремо та доступні власнику. Анонімні відгуки про Premium за згодою автора можуть бути видимі в боті. Вибір отримання новин зберігається.",
+        "privacy": "<b>Конфіденційність</b>\n\nУ базі бота зберігаються ID, зафіксоване ім’я користувача, мова, налаштування, кількість перевірок, історія доменів/назв файлів, запрошення, підписка та платежі. Текст повідомлень в історії не зберігається.\n\nДля перевірки адрес можуть застосовуватися зовнішні бази загроз; їм передається лише допустимий домен без шляху та приватних параметрів. Файли оцінюються за метаданими; за підключеного VirusTotal може передаватися лише відбиток SHA-256 файлу, не сам файл.\n\nІсторія: до 100 останніх записів. Завантажте JSON з очищеними доменами/іменами файлів, результатами та датами UTC. Файл створюється в пам’яті. Видалення історії не зачепить покупки, налаштування, ліміт чи доставлені файли й повідомлення Telegram.\n\nПідтверджені звернення й відповіді підтримки зберігаються окремо та доступні власнику. Анонімні відгуки про Premium за згодою автора можуть бути видимі в боті. Вибір отримання новин зберігається.",
         "erase_prompt": "<b>Видалити історію перевірок?</b>\n\nБуде видалено записи перевірок лише вашого акаунта з бази AntiScam. Підписка, платежі, налаштування та денний ліміт не зміняться. Повідомлення в Telegram залишаться.\n\nДію не можна скасувати. Підтвердьте нижче; кнопка діє 5 хвилин.",
         "erase_done": "Історію перевірок видалено. Інші дані не змінено.",
         "erase_cancel": "Видалення скасовано. Історію збережено.",
@@ -308,7 +348,27 @@ COPY = {
         },
         "btn_news": "Новини / сповіщення",
         "btn_support": "Підтримка",
-        "btn_reviews": "Відгуки про Premium"
+        "btn_reviews": "Відгуки про Premium",
+        "btn_history_export": "Завантажити JSON",
+        "export_verify": "Спершу підтвердьте акаунт через /start.",
+        "export_caption": "<b>Історія перевірок (JSON)</b>\nЗаписів: {count} · прихованих імен: {redacted}.\nДати в UTC. Неоднозначні старі значення приховано. Бот створює файл у пам’яті й не зберігає окремої копії. У файлі немає тексту повідомлень, платежів чи даних інших користувачів.",
+        "export_verdicts": {
+            "safe": "Явних загроз не знайдено",
+            "warning": "Обережно / неповна перевірка",
+            "danger": "Небезпечно",
+            "unknown": "Немає даних"
+        },
+        "history_summary": "Збережено: {total} · показано: {shown}",
+        "history_target_labels": {
+            "host": "Домен/адреса",
+            "file": "Ім’я файлу",
+            "host_or_file": "Домен або ім’я файлу",
+            "qr": "QR-код",
+            "qr_login": "QR-код входу в Telegram",
+            "message_indicator": "Ознаки шахрайства в повідомленні",
+            "unavailable": "Ім’я не збережено",
+            "redacted": "Ім’я приховано"
+        }
     },
     "es": {
         "btn_safety": "Centro de seguridad",
@@ -330,7 +390,7 @@ COPY = {
         "scam_none": "<b>No se han encontrado indicios evidentes</b>\n\nNo hay coincidencias con patrones conocidos.",
         "scam_caution": "Esto no demuestra fraude ni seguridad. No compartas contraseñas ni códigos; verifica las solicitudes de dinero por un canal independiente.",
         "scam_unknown": "Se ha encontrado un indicio sospechoso adicional.",
-        "privacy": "<b>Privacidad</b>\n\nLa base de datos del bot guarda tu ID, nombre de usuario observado, idioma, ajustes, contador de comprobaciones, historial de dominios/nombres de archivo, invitaciones, suscripción y pagos. No guarda el texto de mensajes en el historial.\n\nLas comprobaciones de direcciones pueden usar bases de amenazas externas; solo se comparte un dominio admisible sin ruta ni parámetros privados. Los archivos se evalúan por sus metadatos; si VirusTotal está conectado, solo puede enviarse su huella SHA-256, no el archivo.\n\nPuedes borrar el historial de comprobaciones; no elimina mensajes de Telegram, ajustes, límite ni registros de compras.\n\nLas solicitudes de soporte confirmadas y las respuestas se guardan por separado para el propietario. Las opiniones anónimas consentidas de Premium pueden ser visibles dentro del bot. Se guarda tu preferencia de noticias.",
+        "privacy": "<b>Privacidad</b>\n\nLa base de datos del bot guarda tu ID, nombre de usuario observado, idioma, ajustes, contador de comprobaciones, historial de dominios/nombres de archivo, invitaciones, suscripción y pagos. No guarda el texto de mensajes en el historial.\n\nLas comprobaciones de direcciones pueden usar bases de amenazas externas; solo se comparte un dominio admisible sin ruta ni parámetros privados. Los archivos se evalúan por sus metadatos; si VirusTotal está conectado, solo puede enviarse su huella SHA-256, no el archivo.\n\nHistorial: hasta 100 registros recientes. Exporta JSON con dominios/nombres depurados, resultados y fechas UTC. El archivo se crea en memoria. Borrar el historial no afecta a compras, ajustes, límite ni mensajes o archivos ya entregados en Telegram.\n\nLas solicitudes de soporte confirmadas y las respuestas se guardan por separado para el propietario. Las opiniones anónimas consentidas de Premium pueden ser visibles dentro del bot. Se guarda tu preferencia de noticias.",
         "erase_prompt": "<b>¿Borrar el historial de comprobaciones?</b>\n\nSolo se borrarán los registros de comprobaciones de tu cuenta de la base de AntiScam. Tu suscripción, pagos, ajustes y límite diario no cambiarán. Los mensajes de Telegram seguirán ahí.\n\nNo se puede deshacer. Confirma abajo; el botón caduca en 5 minutos.",
         "erase_done": "Historial de comprobaciones borrado. Los demás datos no se han modificado.",
         "erase_cancel": "Borrado cancelado. Se ha conservado el historial.",
@@ -411,6 +471,26 @@ COPY = {
         },
         "btn_news": "Noticias / avisos",
         "btn_support": "Soporte",
-        "btn_reviews": "Opiniones de Premium"
+        "btn_reviews": "Opiniones de Premium",
+        "btn_history_export": "Exportar JSON",
+        "export_verify": "Verifica primero tu cuenta con /start.",
+        "export_caption": "<b>Historial de comprobaciones (JSON)</b>\nRegistros: {count} · nombres ocultos: {redacted}.\nLas fechas están en UTC. Se omiten valores antiguos ambiguos. El bot crea el archivo en la memoria, sin conservar una copia aparte. El archivo no contiene textos de mensajes, pagos ni datos de otros usuarios.",
+        "export_verdicts": {
+            "safe": "Sin amenazas evidentes",
+            "warning": "Precaución / comprobación incompleta",
+            "danger": "Peligroso",
+            "unknown": "Sin datos"
+        },
+        "history_summary": "Guardados: {total} · visibles: {shown}",
+        "history_target_labels": {
+            "host": "Dominio/dirección",
+            "file": "Nombre del archivo",
+            "host_or_file": "Dominio o nombre de archivo",
+            "qr": "Código QR",
+            "qr_login": "QR de acceso a Telegram",
+            "message_indicator": "Indicios de fraude en un mensaje",
+            "unavailable": "Nombre no guardado",
+            "redacted": "Nombre oculto"
+        }
     }
 }

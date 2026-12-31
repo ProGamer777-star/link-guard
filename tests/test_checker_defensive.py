@@ -1,5 +1,6 @@
 """Offline checker regressions: no submitted host or real service is contacted."""
 
+import asyncio
 import hashlib
 import io
 import unittest
@@ -122,6 +123,11 @@ class StaticURLTests(unittest.IsolatedAsyncioTestCase):
 
         with patch.object(checker.httpx, "AsyncClient", side_effect=factory):
             result = await checker.analyze_url("https://personal.example.com/public-fixture-path", "fake-sb-key", "fake-vt-key")
+            # Mutating a displayed report cannot poison the domain-only cache for another user.
+            result.reputation["virustotal"]["harmless"] = 999
+            cached_report = await checker.analyze_url("https://other.example.com/second-fixture", "fake-sb-key", "fake-vt-key")
+            self.assertEqual(cached_report.reputation["virustotal"], {"harmless": 12})
+            result.reputation["virustotal"]["harmless"] = 12
         self.assertEqual(len(calls), 5)
         for request in calls:
             serialized = str(request.url) + request.content.decode(errors="replace")
@@ -157,12 +163,82 @@ class StaticURLTests(unittest.IsolatedAsyncioTestCase):
         result = checker.extract_urls("Contact mail@example.com; release 1.2.3; see example.com/path or https://example.net")
         self.assertEqual(result, ["https://example.com/path", "https://example.net"])
         self.assertEqual(checker.extract_urls("exam\u200bple.com"), [])
+        self.assertEqual(checker.extract_urls("exam\u202eple.com"), [])
+        self.assertEqual(checker.extract_urls("mail.example.com@example.net example.com+tag@example.net"), [])
+        with patch.object(checker, "MAX_EXTRACT_TEXT", 25):
+            self.assertEqual(checker.extract_urls("https://example.com/very-long-path"), [])
+        with patch.object(checker, "MAX_EXTRACT_TEXT", 45):
+            self.assertEqual(checker.extract_urls("https://example.com/?next=example.net&extra=longvalue"), [])
 
     async def test_positive_passive_evidence_can_raise_risk_but_scope_is_still_incomplete(self):
         with patch.object(checker, "_domain_reputation", AsyncMock(return_value={"urlhaus": {"listed": True}})):
             result = await checker.analyze_url("https://example.com/")
         self.assertTrue(any(f.code == "urlhaus" and f.level == "critical" for f in result.flags))
         self.assertIn("check_incomplete", codes(result))
+
+
+    async def test_timeout_and_exception_do_not_discard_successful_other_provider(self):
+        original_client = httpx.AsyncClient
+        cancelled = asyncio.Event()
+        async def stalled(*_args):
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cancelled.set()
+        def factory(*args, **kwargs):
+            def unexpected(request):
+                self.fail(f"Unexpected network path: {request.url.host}")
+            return original_client(*args, transport=httpx.MockTransport(unexpected), **kwargs)
+        with patch.object(checker.httpx, "AsyncClient", side_effect=factory), \
+             patch.object(checker, "TIMEOUT", 0.02), \
+             patch.object(checker, "_rdap_age", side_effect=stalled), \
+             patch.object(checker, "_urlhaus_check", AsyncMock(return_value={"listed": True})), \
+             patch.object(checker, "_urlscan_search", AsyncMock(side_effect=RuntimeError("fixture failure"))):
+            result = await asyncio.wait_for(checker.analyze_url("https://example.com/"), timeout=1)
+        self.assertTrue(cancelled.is_set())
+        self.assertIn("urlhaus", codes(result))
+        self.assertIn("check_incomplete", codes(result))
+        self.assertIsNone(result.domain_age)
+        self.assertNotIn("urlscan", result.reputation)
+
+    async def test_malformed_provider_entries_and_timeout_only_stats_do_not_claim_clean(self):
+        original_client = httpx.AsyncClient
+        requests = []
+        def responder(request):
+            requests.append(request.url.host)
+            if request.url.host == "rdap.org":
+                return httpx.Response(200, json={"events": [None, {"eventAction": "registration", "eventDate": "bad-date"}, {"eventAction": "registration", "eventDate": "2010-01-01T00:00:00Z"}]})
+            if request.url.host == "urlhaus-api.abuse.ch":
+                return httpx.Response(200, json={"query_status": "no_results"})
+            if request.url.host == "urlscan.io":
+                return httpx.Response(200, json={"results": [{"verdicts": None}, {"verdicts": {"overall": {"malicious": True}}}]})
+            if request.url.host == "safebrowsing.googleapis.com":
+                return httpx.Response(200, json={"matches": [None, {}]})
+            if request.url.host == "www.virustotal.com":
+                return httpx.Response(200, json={"data": {"attributes": {"last_analysis_stats": {"timeout": 8, "failure": 3}}}})
+            self.fail(f"Unexpected destination: {request.url.host}")
+        def factory(*args, **kwargs):
+            return original_client(*args, transport=httpx.MockTransport(responder), **kwargs)
+        with patch.object(checker.httpx, "AsyncClient", side_effect=factory):
+            result = await checker.analyze_url("https://example.net", "fake-sb-key", "fake-vt-key")
+        self.assertEqual(len(requests), 5)
+        self.assertGreater(result.domain_age, 30)
+        self.assertEqual(result.reputation["urlscan"], {"total": 1, "malicious": 1})
+        self.assertIn("urlscan", codes(result))
+        self.assertNotIn("safe_browsing", result.reputation)
+        self.assertNotIn("virustotal", result.reputation)
+        self.assertIn("check_incomplete", codes(result))
+
+    async def test_cancelled_check_is_not_swallowed(self):
+        started = asyncio.Event()
+        async def pending():
+            started.set()
+            await asyncio.Event().wait()
+        task = asyncio.create_task(checker._bounded_provider(pending(), 10))
+        await started.wait()
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
 
 
 class FileTriageTests(unittest.IsolatedAsyncioTestCase):
@@ -190,6 +266,19 @@ class FileTriageTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("file_unverified", file_codes(result))
                 if name.endswith(".tar.gz"):
                     self.assertNotIn("double_ext", file_codes(result))
+        bot.download.assert_not_awaited()
+
+    async def test_normal_filename_and_container_types_not_flagged_for_harmless_variations(self):
+        bot = SimpleNamespace(download=AsyncMock())
+        for name, mime in (("Фото №1.png", "image/png"), ("photo.jpg", "image/pjpeg"), ("recording.mp4", "audio/mp4"), ("clip.webm", "audio/webm")):
+            with self.subTest(name=name):
+                result = await checker.check_file(bot, message_file(name, mime))
+                self.assertNotIn("file_visibility", file_codes(result))
+                self.assertNotIn("mime_mismatch", file_codes(result))
+                self.assertIn("file_unverified", file_codes(result))
+        altered_suffix = await checker.check_file(bot, message_file("fixture．exe", "application/octet-stream"))
+        self.assertIn("file_visibility", file_codes(altered_suffix))
+        self.assertIn("bad_ext", file_codes(altered_suffix))
         bot.download.assert_not_awaited()
 
     async def test_configured_hash_lookup_submits_only_hash(self):
@@ -235,15 +324,39 @@ class FileTriageTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("file_unverified", file_codes(result))
 
 
+    async def test_file_timeout_only_report_stays_unknown_with_no_clean_marker(self):
+        data = b"local test bytes"
+        async def download(_file_id, *, destination):
+            destination.write(data)
+        bot = SimpleNamespace(download=AsyncMock(side_effect=download))
+        original_client = httpx.AsyncClient
+        def responder(request):
+            self.assertEqual(request.url.host, "www.virustotal.com")
+            return httpx.Response(200, json={"data": {"attributes": {"last_analysis_stats": {"timeout": 20, "failure": 3}}}})
+        def factory(*args, **kwargs):
+            return original_client(*args, transport=httpx.MockTransport(responder), **kwargs)
+        with patch.object(checker.httpx, "AsyncClient", side_effect=factory):
+            result = await checker.check_file(bot, message_file("fixture.txt", "text/plain", len(data)), "fake-vt-key")
+        self.assertTrue(result.downloaded)
+        self.assertIsNone(result.vt_stats)
+        self.assertNotIn("vt_clean", file_codes(result))
+        self.assertIn("file_unverified", file_codes(result))
+
+
 class SocialAndQRTests(unittest.TestCase):
     def test_social_engineering_patterns_multilingual(self):
         examples = (
             ("Пришли код подтверждения из SMS", "code_request"),
             ("Send your recovery phrase", "credential_request"),
             ("Надішли пароль", "credential_request"),
+            ("Надішліть код підтвердження", "code_request"),
             ("Envía el código de verificación", "code_request"),
+            ("Envíame el código de verificación", "code_request"),
+            ("Please provide your backup code", "code_request"),
+            ("Enter your PIN", "code_request"),
             ("Оплати комиссию чтобы получить выигрыш", "fee_prize"),
             ("Срочно, аккаунт будет заблокирован", "urgency"),
+            ("Your account will be blocked in 30 minutes", "urgency"),
             ("Install remote access software", "remote_access"),
             ("Share your screen", "remote_access"),
             ("Проголосуй: example.com/vote", "vote"),
@@ -254,8 +367,11 @@ class SocialAndQRTests(unittest.TestCase):
                 self.assertIn(want, extras.scam_signs(fixture))
 
     def test_neutral_text_and_clear_negative_instruction_do_not_warn(self):
-        for fixture in ("Hello, see you tomorrow", "Never share your verification code", "Никогда не сообщи код подтверждения", "👩\u200d💻 Working on a project"):
-            self.assertEqual(extras.scam_signs(fixture), [])
+        for fixture in ("Hello, see you tomorrow", "Never share your verification code", "Никогда не сообщи код подтверждения", "👩\u200d💻 Working on a project",
+                        "Download screensaver", "Share a screenshot of settings", "Что такое пассивный доход", "Vote for our team, email me at user@example.com",
+                        "Send me the map pin", "Нельзя отправить код подтверждения"):
+            with self.subTest(fixture=fixture):
+                self.assertEqual(extras.scam_signs(fixture), [])
 
     def test_invisible_character_inside_word_is_detected(self):
         self.assertIn("visibility", extras.scam_signs("exam\u200bple"))
@@ -270,3 +386,46 @@ class SocialAndQRTests(unittest.TestCase):
         with patch.object(extras, "MAX_QR_PIXELS", 1), patch.object(extras.zxingcpp, "read_barcodes", Mock()) as decode:
             self.assertEqual(extras.read_qr(out.getvalue()), [])
             decode.assert_not_called()
+
+
+class QRDecodeTests(unittest.TestCase):
+    @staticmethod
+    def png_fixture(text):
+        bitmap = extras.zxingcpp.write_barcode(extras.zxingcpp.BarcodeFormat.QRCode, text, width=128, height=128)
+        view = memoryview(bitmap)
+        height, width = view.shape
+        with Image.frombytes("L", (width, height), view.tobytes()) as img:
+            out = io.BytesIO()
+            img.save(out, format="PNG")
+            return out.getvalue()
+
+    def test_actual_local_qr_decode_and_invalid_image_status(self):
+        data = self.png_fixture("benign offline fixture")
+        self.assertEqual(extras.scan_qr(data), (["benign offline fixture"], True))
+        self.assertEqual(extras.read_qr(data), ["benign offline fixture"])
+        self.assertEqual(extras.scan_qr(b"not an image"), ([], False))
+        with patch.object(extras, "MAX_QR_BYTES", len(data) - 1):
+            self.assertEqual(extras.scan_qr(data), ([], False))
+
+    def test_qr_download_bounds_actual_writes(self):
+        with patch.object(extras, "MAX_QR_BYTES", 4), extras.QRDownloadBuffer() as buf:
+            buf.write(b"123")
+            with self.assertRaises(ValueError):
+                buf.write(b"45")
+            self.assertEqual(buf.getvalue(), b"123")
+
+    def test_qr_truncation_or_decoder_error_marks_incomplete(self):
+        data = self.png_fixture("benign fixture")
+        fake = [SimpleNamespace(valid=True, text="first"), SimpleNamespace(valid=False, text="partial"),
+                SimpleNamespace(valid=True, text="second")]
+        with patch.object(extras.zxingcpp, "read_barcodes", return_value=fake), patch.object(extras, "MAX_QR_RESULTS", 1):
+            self.assertEqual(extras.scan_qr(data), (["first"], False))
+        with patch.object(extras.zxingcpp, "read_barcodes", side_effect=ValueError("fixture decoder failure")):
+            self.assertEqual(extras.scan_qr(data), ([], False))
+
+    def test_qr_animation_only_first_frame_is_not_complete(self):
+        out = io.BytesIO()
+        with Image.new("RGB", (6, 6), "white") as first, Image.new("RGB", (6, 6), "black") as second:
+            first.save(out, format="GIF", save_all=True, append_images=[second], duration=100, loop=0)
+        with patch.object(extras.zxingcpp, "read_barcodes", return_value=[]):
+            self.assertEqual(extras.scan_qr(out.getvalue()), ([], False))

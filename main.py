@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 from functools import partial
 from pathlib import Path
 
-from aiogram import Bot, Dispatcher, F
+from aiogram import Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ChatAction, ChatType, ParseMode
 from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
@@ -31,6 +31,7 @@ import admin
 import admin_roles
 import branding
 import campaigns
+import history_export
 import reviews
 import support_tickets
 import billing
@@ -39,7 +40,7 @@ from premium_texts import COPY as PREMIUM_TEXTS
 import storage
 import safety_center
 from checker import CheckResult, FileResult, analyze_url, check_file, escape, extract_urls
-from extras import read_qr, scam_signs
+from extras import QRDownloadBuffer, scan_qr, MAX_QR_BYTES, scam_signs
 from texts import QUIZ, TEXTS
 
 BOT_TOKEN = os.getenv("BOT_TOKEN")
@@ -56,7 +57,9 @@ ASSETS = Path(__file__).parent / "assets"
 CAPTCHA_ALPHABET = "ACDEFHJKMNPRTUVWXY34679"
 CAPTCHA_TRIES = 3
 CAPTCHA_BLOCK = 60  # секунд
-MAX_IMAGE = 10 * 1024 * 1024
+MAX_IMAGE = MAX_QR_BYTES
+QR_GATE = asyncio.Semaphore(2)
+QR_DOWNLOAD_TIMEOUT = 15
 ICONS = {"safe": "🟢", "warning": "🟡", "danger": "🔴"}
 
 RATE_LIMIT = 8          # проверок в минуту от одного человека
@@ -66,6 +69,15 @@ dp.include_router(admin.router)
 dp.include_router(campaigns.router)
 dp.include_router(support_tickets.router)
 dp.include_router(reviews.router)
+dp.include_router(history_export.router)
+# Catch unrecognised callbacks only after every feature router had an opportunity.
+callback_fallback = Router()
+dp.include_router(callback_fallback)
+
+
+@callback_fallback.callback_query()
+async def unknown_callback(call: CallbackQuery, lang: str) -> None:
+    await call.answer(safety_center.COPY[lang]["stale"], show_alert=True)
 captchas: dict = {}     # user_id -> {"code": str, "fails": int, "blocked_until": float}
 file_ids: dict = {}     # путь к картинке или стикеру -> file_id в Telegram
 connections: dict = {}  # business_connection_id -> BusinessConnection
@@ -284,24 +296,30 @@ async def on_captcha(call: CallbackQuery, lang: str) -> None:
 @dp.message.outer_middleware()
 @dp.callback_query.outer_middleware()
 async def require_captcha(handler, event, data):
-    """Капча ограничивает личные проверки, но не условия оплаты и поддержку."""
+    """Все команды интерфейса приватны. Условия оплаты доступны до проверки CAPTCHA."""
     message = event.message if isinstance(event, CallbackQuery) else event
     user = event.from_user
     chat = getattr(message, "chat", None)
-    if user and not user.is_bot and chat and chat.type == ChatType.PRIVATE and chat.id == user.id:
+    private_actor = bool(user and not user.is_bot and chat and chat.type == ChatType.PRIVATE and chat.id == user.id)
+    if isinstance(event, CallbackQuery) and (not private_actor or not isinstance(message, Message)):
+        await event.answer(safety_center.COPY[guess_lang(user)]["private_only"], show_alert=True)
+        return None
+    if private_actor:
         await storage.record_user_identity(user.id, user.username)
         if isinstance(event, CallbackQuery):
             action = event.data or ""
+            # A different screen is a change of intent; abandon unsubmitted drafts only.
             if not action.startswith("support:"):
                 support_tickets.cancel_input(user.id)
             if not action.startswith("reviews:"):
                 reviews.cancel_input(user.id)
-            if action.startswith(("support:", "reviews:", "screen:", "campaigns:", "safety:")):
+            if not action.startswith("campaigns:"):
+                campaigns.cancel_pending(user.id)
+            if not (action == "admin" or action.startswith("admin:")):
                 await admin.reset_state(message)
-            if action.startswith(("support:", "reviews:", "campaigns:")):
-                safety_center.sessions.cancel_text(user.id)
+            safety_center.sessions.cancel_text(user.id)
     verified, lang = await storage.get_user(user.id) if user else (False, None)
-    data["lang"] = lang or guess_lang(user)
+    data["lang"] = lang if lang in TEXTS else guess_lang(user)
     if isinstance(event, Message):
         if event.successful_payment:  # оплату нельзя терять ни при каких условиях
             return await handler(event, data)
@@ -395,7 +413,7 @@ def message_urls(message: Message) -> list:
             url = entity.extract_from(text)
             found.append(url if "://" in url else f"https://{url}")
     found += [u.rstrip(".,!?;:)") for u in extract_urls(text)]
-    return list(dict.fromkeys(u for u in found if u.lower().startswith(("http://", "https://"))))
+    return list(dict.fromkeys(u for u in found if isinstance(u, str) and u.lower().startswith(("http://", "https://"))))
 
 
 def image_of(message: Message):
@@ -403,7 +421,7 @@ def image_of(message: Message):
     if message.photo:
         return message.photo[-1]
     doc = message.document
-    if doc and (doc.mime_type or "").startswith("image/") and (doc.file_size or 0) <= MAX_IMAGE:
+    if doc and (doc.mime_type or "").startswith("image/"):
         return doc
     return None
 
@@ -421,13 +439,22 @@ async def reports(bot: Bot, message: Message, lang: str):
     urls = message_urls(message)
     image = image_of(message)
     if image:
-        codes = []
+        codes, complete = [], False
         try:
-            buf = io.BytesIO()
-            await bot.download(image.file_id, destination=buf)
-            codes = read_qr(buf.getvalue())
-        except Exception:
-            logger.exception("Could not read an image")
+            if (getattr(image, "file_size", None) or 0) <= MAX_IMAGE:
+                async with QR_GATE:
+                    with QRDownloadBuffer() as buf:
+                        await asyncio.wait_for(bot.download(image.file_id, destination=buf), timeout=QR_DOWNLOAD_TIMEOUT)
+                        codes, complete = await asyncio.to_thread(scan_qr, buf.getvalue())
+        except Exception as exc:
+            logger.warning("Could not read an image (%s)", type(exc).__name__)
+        # Never echo decoded non-HTTP text back (it can contain codes or credentials).
+        qr_hidden = {
+            "ru":"QR содержит данные неизвестного типа; безопасность не подтверждена. Содержимое скрыто.",
+            "en":"QR contains unverified data. Safety is not confirmed; contents are hidden.",
+            "uk":"QR містить неперевірені дані. Безпека не підтверджена; вміст приховано.",
+            "es":"El QR contiene datos no verificados. Su seguridad no está confirmada; contenido oculto.",
+        }[lang]
         for content in codes[:3]:
             if content.lower().startswith("tg://login"):
                 yield ("danger", True, build_caption(
@@ -435,11 +462,14 @@ async def reports(bot: Bot, message: Message, lang: str):
             elif content.lower().startswith(("http://", "https://")):
                 urls.append(content)
             elif is_private(message):
-                yield ("safe", False, f"🔳 <b>{t['qr_found']}</b>\n<code>{escape(content[:600])}</code>\n{t['qr_text']}", "QR", None)
-        if not codes and is_private(message) and not urls and message.photo:
-            yield (None, False, t["no_qr"], "", None)
+                yield ("warning", False, f"🔳 <b>{t['warning']}</b>\n{qr_hidden}", "QR", None)
+        if is_private(message):
+            if not complete or len(codes) > 3:
+                yield (None, False, t["check_failed"], "", None)
+            elif not codes and not urls and message.photo:
+                yield (None, False, t["no_qr"], "", None)
     media = message.document or message.video or message.audio or message.voice or message.animation
-    if media and not (image and message.document and urls):
+    if media:
         result = await check_file(bot, message, VT_KEY)
         yield (verdict_of({level for level, _, _ in result.flags}), file_is_suspicious(result),
                format_file_result(result, lang), result.name, None)
@@ -448,11 +478,14 @@ async def reports(bot: Bot, message: Message, lang: str):
         yield ("warning", True, build_caption(
             [f"<b>{t['warning']}: {t['scam_title']}</b>"],
             [reason_line(t, t["scam"][s], s) for s in signs], []), t["scam_title"], None)
-    for url in list(dict.fromkeys(urls))[:5]:
+    unique_urls = list(dict.fromkeys(urls))
+    if is_private(message) and len(unique_urls) > 5:
+        yield (None, False, t["check_failed"], "", None)
+    for url in unique_urls[:5]:
         try:
             yield await url_report(url, lang)
-        except Exception:
-            logger.exception("URL check failed")
+        except Exception as exc:
+            logger.warning("URL check failed (%s)", type(exc).__name__)
             if is_private(message):
                 yield (None, False, t["check_failed"], "", None)
 
@@ -466,6 +499,7 @@ async def cmd_start(message: Message, lang: str) -> None:
             safety_center.sessions.cancel_text(message.from_user.id)
             support_tickets.cancel_input(message.from_user.id)
             reviews.cancel_input(message.from_user.id)
+            campaigns.cancel_pending(message.from_user.id)
             await admin.reset_state(message)
         await send_sticker(message, "hello")
         await send_screen(message, "menu", lang)
@@ -548,6 +582,7 @@ async def on_menu_new(call: CallbackQuery, lang: str) -> None:
 async def on_lang(call: CallbackQuery) -> None:
     lang = call.data.split(":", 1)[1]
     if lang not in TEXTS:
+        await call.answer("Language unavailable", show_alert=True)
         return
     await storage.save_user(call.from_user.id, "lang", lang)
     await call.answer(TEXTS[lang]["lang_saved"])
@@ -556,9 +591,13 @@ async def on_lang(call: CallbackQuery) -> None:
 
 @dp.callback_query(F.data.startswith("guide:"))
 async def on_guide(call: CallbackQuery, lang: str) -> None:
-    await call.answer()
     t = TEXTS[lang]
-    index = int(call.data.split(":")[1]) % len(t["guides"])
+    raw = call.data.split(":", 1)[1]
+    if not raw.isascii() or not raw.isdigit() or len(raw)>3 or not 0 <= int(raw) < len(t["guides"]):
+        await call.answer(safety_center.COPY[lang]["stale"], show_alert=True)
+        return
+    index = int(raw)
+    await call.answer()
     following = (index + 1) % len(t["guides"])
     await show(call.message, lang, "guide", t["guides"][index][1], keyboard(
         [(t["btn_next"], f"guide:{following}")],
@@ -584,13 +623,17 @@ async def on_history(call: CallbackQuery, lang: str) -> None:
     counts, last = await storage.history(uid)
     lines = [t["history"], ""]
     if last:
+        total = max(sum(counts.values()), len(last))
+        lines.append(c["history_summary"].format(total=total, shown=len(last)))
         lines.append("   ".join(f"{icon} {counts.get(v, 0)}" for v, icon in ICONS.items()))
         lines.append("")
-        lines += [f"{ICONS[v]} <code>{escape(target[:60])}</code> · "
-                  f"{datetime.fromtimestamp(created, timezone.utc):%d.%m}" for target, v, created in last]
+        lines += [f"{ICONS.get(v, '⚪')} <code>{escape(history_export.display_target(target, lang))}</code> · "
+                  f"{history_export.display_date(created)}" for target, v, created in last]
     else:
         lines.append(t["history_empty"])
-    rows = [[(t["btn_clear"], "history_clear")]] if last else []
+    rows = [[(c["btn_history_export"], "history:export")]]
+    if last:
+        rows.append([(t["btn_clear"], "history_clear")])
     await show(call.message, lang, "history", "\n".join(lines), keyboard(*rows, [(t["btn_back"], "screen:menu")]))
 
 
@@ -608,14 +651,24 @@ def quiz_screen(lang: str, number: int, score: int, note: str = "") -> tuple:
 
 @dp.callback_query(F.data.startswith("quiz:"))
 async def on_quiz(call: CallbackQuery, lang: str) -> None:
+    if call.data != "quiz:0:0":
+        await call.answer(safety_center.COPY[lang]["stale"], show_alert=True)
+        return
     await call.answer()
     await show(call.message, lang, *quiz_screen(lang, 0, 0))
 
 
 @dp.callback_query(F.data.startswith("answer:"))
 async def on_answer(call: CallbackQuery, lang: str) -> None:
+    parts = call.data.split(":")[1:]
+    if len(parts)!=3 or any(not v.isascii() or not v.isdigit() or len(v)>3 for v in parts):
+        await call.answer(safety_center.COPY[lang]["stale"], show_alert=True)
+        return
+    number, score, choice = map(int, parts)
+    if not (0 <= number < len(QUIZ) and 0 <= score <= number and 0 <= choice < len(QUIZ[number][0])):
+        await call.answer(safety_center.COPY[lang]["stale"], show_alert=True)
+        return
     await call.answer()
-    number, score, choice = map(int, call.data.split(":")[1:])
     t = TEXTS[lang]
     right = QUIZ[number][1] == choice
     note = f"{t['quiz_right' if right else 'quiz_wrong']} {t['quiz_why'][number]}"
@@ -680,7 +733,7 @@ def format_details(r: CheckResult, lang: str) -> str:
         if data is None:
             state = unknown
         else:
-            bad = data.get("listed") or data.get("malicious") or data.get("matches") or data.get("phishing")
+            bad = data.get("listed") or data.get("malicious") or data.get("suspicious") or data.get("matches") or data.get("phishing")
             state = f"🔴 {t['d_listed']}" if bad else f"🟢 {t['d_clean']}"
         lines.append(f"{name}: {state}")
     return "\n".join(lines)
@@ -827,6 +880,7 @@ async def cmd_terms(message: Message, lang: str) -> None:
         uid = message.from_user.id
         support_tickets.cancel_input(uid)
         reviews.cancel_input(uid)
+        campaigns.cancel_pending(uid)
         safety_center.sessions.cancel_text(uid)
         await admin.reset_state(message)
         label = {"ru":"Поддержка", "en":"Support", "uk":"Підтримка", "es":"Soporte"}[lang]

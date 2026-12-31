@@ -7,7 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 from aiogram.enums import ChatType
-from aiogram.exceptions import TelegramBadRequest
+from aiogram.exceptions import TelegramBadRequest, TelegramNetworkError
 from aiogram.methods import SendMessage
 
 import billing
@@ -165,6 +165,152 @@ class SupportTests(unittest.IsolatedAsyncioTestCase):
         await support.on_callback(stale, "en")
         self.bot.send_message.assert_not_awaited()
         self.assertEqual(await storage._rows("SELECT id FROM support_tickets"), [])
+
+    async def test_definite_rejection_retry_requires_owner_confirmation_and_original_target(self):
+        self.bot.send_message.side_effect = failure(OWNER)
+        _, ticket_id = await self.create_through_ui()
+        original = await support.ticket_for(OWNER, ticket_id, owner=True)
+        self.assertEqual((original.notify_state, original.notify_owner_id), ("failed", OWNER))
+        await support.init()
+        self.bot.send_message.side_effect = None
+        self.bot.send_message.reset_mock()
+        # Even another configured owner may not re-notify a former owner.
+        with patch.object(billing, "ADMIN_ID", OTHER):
+            moved = callback(OTHER, f"support:owner_retry_notify:{ticket_id}", self.bot)
+            await support.on_callback(moved, "en")
+            self.assertTrue(moved.answer.await_args.kwargs["show_alert"])
+            self.assertIsNone(support._draft_for(OTHER))
+        forged = callback(USER, f"support:owner_retry_notify:{ticket_id}", self.bot)
+        await support.on_callback(forged, "en")
+        self.assertTrue(forged.answer.await_args.kwargs["show_alert"])
+        await support.on_callback(callback(OWNER, f"support:owner_retry_notify:{ticket_id}", self.bot), "en")
+        self.bot.send_message.assert_not_awaited()
+        token = support._draft_for(OWNER).token
+        await support.on_callback(callback(OWNER, f"support:confirm:{token}", self.bot), "en")
+        self.bot.send_message.assert_awaited_once()
+        self.assertEqual(self.bot.send_message.await_args.args[0], OWNER)
+        self.assertEqual((await support.ticket_for(OWNER, ticket_id, owner=True)).notify_state, "sent")
+        await support.on_callback(callback(OWNER, f"support:confirm:{token}", self.bot), "en")
+        self.bot.send_message.assert_awaited_once()
+        # A previous definitive reply rejection is independently retryable.
+        self.bot.send_message.side_effect = failure(USER)
+        self.bot.send_message.reset_mock()
+        await support.on_callback(callback(OWNER, f"support:owner_reply:{ticket_id}", self.bot), "en")
+        await support.handle_input(message(OWNER, "Exact <reply>"), "en")
+        await support.on_callback(callback(OWNER, f"support:confirm:{support._draft_for(OWNER).token}", self.bot), "en")
+        reply_id = (await storage._rows("SELECT id FROM support_replies"))[0][0]
+        self.assertEqual((await support.reply_for(OWNER, reply_id, owner=True)).delivery_state, "failed")
+        self.bot.send_message.side_effect = None
+        self.bot.send_message.reset_mock()
+        begin = callback(OWNER, f"support:owner_retry_reply:{reply_id}", self.bot)
+        await support.on_callback(begin, "en")
+        self.assertIn("Exact &lt;reply&gt;", sent_text(begin.message))
+        self.bot.send_message.assert_not_awaited()
+        token = support._draft_for(OWNER).token
+        await support.on_callback(callback(OWNER, f"support:confirm:{token}", self.bot), "en")
+        self.bot.send_message.assert_awaited_once()
+        self.assertEqual(self.bot.send_message.await_args.args[0], USER)
+        self.assertIn("Exact &lt;reply&gt;", self.bot.send_message.await_args.args[1])
+        self.assertEqual((await support.reply_for(OWNER, reply_id, owner=True)).delivery_state, "sent")
+        self.assertEqual(len(await storage._rows("SELECT id FROM support_replies")), 1)
+
+    async def test_uncertain_or_interrupted_send_never_retries(self):
+        self.bot.send_message.side_effect = TelegramNetworkError(method=SendMessage(chat_id=OWNER, text="test"), message="timeout")
+        _, ticket_id = await self.create_through_ui()
+        self.assertEqual((await support.ticket_for(OWNER, ticket_id, owner=True)).notify_state, "unknown")
+        await support.init()
+        self.bot.send_message.side_effect = None
+        self.bot.send_message.reset_mock()
+        retry = callback(OWNER, f"support:owner_retry_notify:{ticket_id}", self.bot)
+        await support.on_callback(retry, "en")
+        self.assertTrue(retry.answer.await_args.kwargs["show_alert"])
+        self.bot.send_message.assert_not_awaited()
+        self.assertIsNone(await support._deliver_notification(self.bot, ticket_id))
+        # Interruption after durable claim is deliberately not recovered as pending.
+        saved = await support.save_reply(OWNER, ticket_id, "Maybe sent", "interrupted")
+        reply_id = saved[3]
+        self.bot.send_message.side_effect = asyncio.CancelledError()
+        with self.assertRaises(asyncio.CancelledError):
+            await support._deliver_reply(self.bot, OWNER, reply_id)
+        self.assertEqual((await support.reply_for(OWNER, reply_id, owner=True)).delivery_state, "sending")
+        await support.init()
+        self.bot.send_message.side_effect = None
+        self.bot.send_message.reset_mock()
+        retry = callback(OWNER, f"support:owner_retry_reply:{reply_id}", self.bot)
+        await support.on_callback(retry, "en")
+        self.assertTrue(retry.answer.await_args.kwargs["show_alert"])
+        self.assertIsNone(await support._deliver_reply(self.bot, OWNER, reply_id))
+        self.bot.send_message.assert_not_awaited()
+
+    async def test_concurrent_delivery_claim_is_single_send(self):
+        ticket_id, _ = await support.submit_ticket(USER, "en", "Test", "claim-notification")
+        self.assertEqual(sorted(str(v) for v in await asyncio.gather(
+            support._deliver_notification(self.bot, ticket_id), support._deliver_notification(self.bot, ticket_id))),
+            ["None", "sent"])
+        self.bot.send_message.assert_awaited_once()
+        self.assertEqual(self.bot.send_message.await_args.args[0], OWNER)
+        self.bot.send_message.reset_mock()
+        reply_id = (await support.save_reply(OWNER, ticket_id, "Test reply", "claim-reply"))[3]
+        self.assertEqual(sorted(str(v) for v in await asyncio.gather(
+            support._deliver_reply(self.bot, OWNER, reply_id), support._deliver_reply(self.bot, OWNER, reply_id))),
+            ["None", "sent"])
+        self.bot.send_message.assert_awaited_once()
+        self.assertEqual(self.bot.send_message.await_args.args[0], USER)
+
+    async def test_reply_history_paginates_and_cannot_expose_another_user(self):
+        ticket_id, _ = await support.submit_ticket(USER, "en", "😀" * support.MAX_TEXT, "history-user")
+        other_ticket, _ = await support.submit_ticket(OTHER, "en", "Other ticket", "history-other")
+        reply_ids = [(await support.save_reply(OWNER, ticket_id, f"Reply {i}", f"h-{i}"))[3] for i in range(8)]
+        reply_ids.append((await support.save_reply(OWNER, ticket_id, "😀" * support.MAX_TEXT, "h-9"))[3])
+        other_reply = (await support.save_reply(OWNER, other_ticket, "Private other reply", "h-other"))[3]
+        detail = callback(USER, f"support:read:{ticket_id}", self.bot)
+        await support.on_callback(detail, "en")
+        self.assertIn("complete reply", sent_text(detail.message))
+        self.assertLessEqual(len(sent_text(detail.message).encode("utf-16-le")) // 2, 4096)
+        page0 = callback(USER, f"support:history:{ticket_id}:0", self.bot)
+        await support.on_callback(page0, "en")
+        markup = page0.message.answer.await_args.kwargs["reply_markup"]
+        callbacks = [b.callback_data for row in markup.inline_keyboard for b in row]
+        self.assertIn(f"support:reply_read:{reply_ids[-1]}", callbacks)
+        self.assertNotIn(f"support:reply_read:{reply_ids[0]}", callbacks)
+        self.assertIn(f"support:history:{ticket_id}:1", callbacks)
+        page1 = callback(USER, f"support:history:{ticket_id}:1", self.bot)
+        await support.on_callback(page1, "en")
+        callbacks = [b.callback_data for row in page1.message.answer.await_args.kwargs["reply_markup"].inline_keyboard for b in row]
+        self.assertIn(f"support:reply_read:{reply_ids[0]}", callbacks)
+        first = callback(USER, f"support:reply_read:{reply_ids[0]}", self.bot)
+        await support.on_callback(first, "en")
+        self.assertIn("Reply 0", sent_text(first.message))
+        self.assertNotIn("Reply delivery", sent_text(first.message))
+        denied = callback(OTHER, f"support:reply_read:{reply_ids[0]}", self.bot)
+        await support.on_callback(denied, "en")
+        self.assertNotIn("Reply 0", sent_text(denied.message))
+        denied_history = callback(USER, f"support:history:{other_ticket}:0", self.bot)
+        await support.on_callback(denied_history, "en")
+        self.assertEqual(sent_text(denied_history.message), support.COPY["en"]["denied"])
+        owner = callback(OWNER, f"support:owner_reply_read:{other_reply}", self.bot)
+        await support.on_callback(owner, "en")
+        self.assertIn("Private other reply", sent_text(owner.message))
+        self.assertIn("not attempted", sent_text(owner.message))
+        self.bot.send_message.assert_not_awaited()
+
+    async def test_migrated_deliveries_are_unknown_not_retryable(self):
+        old = Path(self.tmp.name) / "old-support.db"
+        with patch.object(storage, "DB_PATH", old):
+            await storage.init()
+            async with storage._db() as db:
+                await db.execute("CREATE TABLE support_tickets (id INTEGER PRIMARY KEY AUTOINCREMENT, nonce TEXT UNIQUE NOT NULL, user_id INTEGER NOT NULL, lang TEXT NOT NULL, body TEXT NOT NULL, created REAL NOT NULL, status TEXT NOT NULL DEFAULT 'open', closed_at REAL)")
+                await db.execute("CREATE TABLE support_replies (id INTEGER PRIMARY KEY AUTOINCREMENT, nonce TEXT UNIQUE NOT NULL, ticket_id INTEGER NOT NULL, body TEXT NOT NULL, created REAL NOT NULL)")
+                await db.execute("INSERT INTO support_tickets (id,nonce,user_id,lang,body,created) VALUES (1,'old',?,'en','Old ticket',100)", (USER,))
+                await db.execute("INSERT INTO support_replies (id,nonce,ticket_id,body,created) VALUES (1,'old-reply',1,'Old reply',100)")
+            await support.init()
+            await support.init()
+            ticket = await support.ticket_for(OWNER, 1, owner=True)
+            self.assertEqual((ticket.notify_state, ticket.notify_owner_id, ticket.body), ("unknown", None, "Old ticket"))
+            self.assertEqual((await support.reply_for(OWNER, 1, owner=True)).delivery_state, "unknown")
+            self.assertIsNone(await support._deliver_notification(self.bot, 1))
+            self.assertIsNone(await support._deliver_reply(self.bot, OWNER, 1))
+            self.bot.send_message.assert_not_awaited()
 
     async def test_owner_permission_and_all_languages(self):
         for lang in support.COPY:

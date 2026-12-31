@@ -118,7 +118,8 @@ def screen(name: str, lang: str):
     elif name == "scam":
         rows = [[(t["btn_back"], "screen:safety"), (t["btn_menu"], "screen:menu")]]
     elif name == "privacy":
-        rows = [[(c["btn_erase"], "history_clear")], [(t["btn_history"], "history")],
+        rows = [[(t["btn_history"], "history"), (c["btn_history_export"], "history:export")],
+                [(c["btn_erase"], "history_clear")],
                 [(t["btn_back"], "screen:settings"), (t["btn_menu"], "screen:menu")]]
     else:
         raise ValueError("Unknown safety screen")

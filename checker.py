@@ -7,6 +7,7 @@ bounded Telegram download solely to calculate a SHA-256 hash.
 """
 import asyncio
 import base64
+import copy
 import hashlib
 import html
 import io
@@ -26,10 +27,12 @@ import tldextract
 TIMEOUT = 8.0
 USER_AGENT = "AntiScamBot/2.0"
 MAX_URL_LENGTH = 4096
+MAX_EXTRACT_TEXT = 16_384
 URL_RE = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
 # Do not auto-download a public suffix list at runtime, or probe a user's host.
 _EXTRACT = tldextract.TLDExtract(cache_dir=None, suffix_list_urls=(), include_psl_private_domains=True)
 _BARE_RE = re.compile(r"(?<![\w@./:\-\u00ad\u200b\u200c\u200d\u2060\ufeff])(?:[\w-]+\.)+[\w-]{2,63}(?::[0-9]{1,5})?(?:[/?#][^\s<>\"']*)?", re.UNICODE)
+_EMAIL_RE = re.compile(r"(?<![\w.!#$%&'*+/=?^_`{|}~-])[\w.!#$%&'*+/=?^_`{|}~-]+@(?:[\w-]+\.)+[\w-]+", re.UNICODE)
 _BIDI = frozenset("\u061c\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069")
 _HIDDEN = _BIDI | frozenset("\u00ad\u034f\u180e\u200b\u200c\u200d\u2060\ufeff")
 _NONSTANDARD_DOTS = frozenset("\u3002\uff0e\uff61")
@@ -220,11 +223,23 @@ class CheckResult:
 
 def extract_urls(text: str) -> list:
     """Extract explicit and ordinary bare links, without repairing hidden/ambiguous syntax."""
-    text = text or ""
+    text = str(text or "")
+    truncated = len(text) > MAX_EXTRACT_TEXT
+    text = text[:MAX_EXTRACT_TEXT]
     explicit = [(m.start(), m.end(), m.group()) for m in URL_RE.finditer(text)]
-    found = list(explicit)
+    emails = [(m.start(), m.end()) for m in _EMAIL_RE.finditer(text)]
+    found = [(start, end, value) for start, end, value in explicit if not truncated or end < len(text)]
+    # Even a clipped explicit URL owns its span: no inner query token becomes a separate link.
+    occupied = [(start, end) for start, end, _ in explicit] + emails
     for m in _BARE_RE.finditer(text):
-        if any(m.start() < end and start < m.end() for start, end, _ in explicit):
+        if truncated and m.end() == len(text):
+            continue
+        if any(m.start() < end and start < m.end() for start, end in occupied):
+            continue
+        # Never salvage a different public host from a visible word split by a format mark.
+        neighbors = text[m.start() - 1:m.start()] if m.start() else ""
+        neighbors += text[m.end():m.end() + 1]
+        if any(c in _HIDDEN or unicodedata.category(c) == "Cf" for c in neighbors):
             continue
         candidate = m.group()
         host = _host("https://" + candidate)
@@ -281,8 +296,12 @@ def _count(value) -> int:
 def _valid_stats(stats) -> Optional[dict]:
     if not isinstance(stats, dict):
         return None
-    counts = {key: value for key, value in stats.items() if isinstance(key, str) and type(value) is int and value >= 0}
-    return counts if any(counts.values()) else None
+    reviewed = {"malicious", "phishing", "suspicious", "harmless", "undetected"}
+    diagnostics = {"timeout", "confirmed-timeout", "failure", "type-unsupported"}
+    counts = {key: value for key, value in stats.items()
+              if key in reviewed | diagnostics and type(value) is int and value >= 0}
+    # Timeouts/errors alone contain no engine verdict and must appear as unknown.
+    return counts if any(counts.get(key, 0) for key in reviewed) else None
 
 
 async def _rdap_age(client, registered: str) -> Optional[int]:
@@ -291,11 +310,19 @@ async def _rdap_age(client, registered: str) -> Optional[int]:
         response = await client.get(f"https://rdap.org/domain/{registered}")
         if response.status_code != 200:
             return None
-        for event in response.json().get("events", []):
-            if event.get("eventAction") == "registration" and event.get("eventDate"):
+        events = response.json().get("events")
+        if not isinstance(events, list):
+            return None
+        for event in events:
+            if not isinstance(event, dict) or event.get("eventAction") != "registration" or not isinstance(event.get("eventDate"), str):
+                continue
+            try:
                 registered_at = datetime.fromisoformat(event["eventDate"].replace("Z", "+00:00"))
                 age = (datetime.now(timezone.utc) - registered_at).days
-                return age if age >= 0 else None
+            except (TypeError, ValueError, OverflowError):
+                continue
+            if age >= 0:
+                return age
     except Exception:
         return None
     return None
@@ -322,8 +349,13 @@ async def _urlscan_search(client, domain: str) -> Optional[dict]:
             entries = response.json().get("results")
             if not isinstance(entries, list):
                 return None
-            verdicts = [x.get("verdicts", {}).get("overall", {}).get("malicious") for x in entries if isinstance(x, dict)]
-            known = [v for v in verdicts if isinstance(v, bool)]
+            known = []
+            for entry in entries:
+                verdicts = entry.get("verdicts") if isinstance(entry, dict) else None
+                overall = verdicts.get("overall") if isinstance(verdicts, dict) else None
+                malicious = overall.get("malicious") if isinstance(overall, dict) else None
+                if isinstance(malicious, bool):
+                    known.append(malicious)
             # Search with no verdicts is absence of data, not a clean verdict.
             if not known:
                 return None
@@ -346,7 +378,12 @@ async def _safe_browsing_check(client, origin: str, key: str) -> Optional[dict]:
         if response.status_code == 200:
             result = response.json()
             if isinstance(result, dict) and "error" not in result and isinstance(result.get("matches", []), list):
-                return {"matches": len(result.get("matches", []))}
+                matches = result.get("matches", [])
+                if not matches:
+                    return {"matches": 0} if "matches" in result or not result else None
+                valid = [item for item in matches if isinstance(item, dict) and item.get("threatType") in
+                         {"MALWARE", "SOCIAL_ENGINEERING", "UNWANTED_SOFTWARE", "POTENTIALLY_HARMFUL_APPLICATION"}]
+                return {"matches": len(valid)} if valid else None
     except Exception:
         pass
     return None
@@ -367,24 +404,34 @@ async def _none():
     return None
 
 
+async def _bounded_provider(awaitable, timeout: float):
+    """One fixed-provider operation has a total deadline; cancellation of the caller propagates."""
+    try:
+        return await asyncio.wait_for(awaitable, timeout=timeout)
+    except Exception:
+        # Never log a provider URL/query/key or return an unvalidated clean result.
+        return None
+
+
 async def _domain_reputation(registered: str, scheme: str, sb_key: str, vt_key: str) -> dict:
     key = (registered, scheme, bool(sb_key), bool(vt_key))
     cached = _cache.get(key)
     if cached and time.monotonic() - cached[0] < CACHE_TTL:
-        return cached[1].copy()
+        return copy.deepcopy(cached[1])
     # Only the public registrable domain, never subdomain/path/query/fragment/userinfo.
     origin = f"{scheme}://{registered}/"
     async with httpx.AsyncClient(headers={"User-Agent": USER_AGENT}, follow_redirects=False, timeout=TIMEOUT) as client:
-        age, uh, us, sb, vt = await asyncio.gather(
+        requests = (
             _rdap_age(client, registered), _urlhaus_check(client, origin), _urlscan_search(client, registered),
             _safe_browsing_check(client, origin, sb_key) if sb_key else _none(),
             _virustotal_check(client, origin, vt_key) if vt_key else _none(),
         )
+        age, uh, us, sb, vt = await asyncio.gather(*(_bounded_provider(request, TIMEOUT) for request in requests))
     data = {k: v for k, v in (("domain_age", age), ("urlhaus", uh), ("urlscan", us), ("safe_browsing", sb), ("virustotal", vt)) if v is not None}
     if len(_cache) >= 500:
         _cache.clear()
     if data:
-        _cache[key] = (time.monotonic(), data.copy())
+        _cache[key] = (time.monotonic(), copy.deepcopy(data))
     return data
 
 
@@ -530,7 +577,7 @@ ACTIVE_DOC_EXTS = {".pdf", ".doc", ".xls", ".ppt", ".rtf", ".svg", ".html", ".ht
 _MIME_GROUP = {**{e: "image/" for e in (".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".svg", ".heic", ".avif")},
                **{e: "video/" for e in (".mp4", ".mov", ".avi", ".mkv", ".webm")},
                **{e: "audio/" for e in (".mp3", ".wav", ".flac", ".m4a", ".opus")}}
-_EXACT_MIME = {".jpg": {"image/jpeg", "image/jpg"}, ".jpeg": {"image/jpeg", "image/jpg"}, ".png": {"image/png"}, ".gif": {"image/gif"},
+_EXACT_MIME = {".jpg": {"image/jpeg", "image/jpg", "image/pjpeg"}, ".jpeg": {"image/jpeg", "image/jpg", "image/pjpeg"}, ".png": {"image/png", "image/x-png"}, ".gif": {"image/gif"},
                ".webp": {"image/webp"}, ".pdf": {"application/pdf"}, ".svg": {"image/svg+xml"},
                ".zip": {"application/zip", "application/x-zip-compressed"}, ".apk": {"application/vnd.android.package-archive"}}
 
@@ -566,6 +613,8 @@ def _normalized_filename(name: str) -> str:
 def _mime_mismatch(ext: str, mime: str) -> bool:
     if not mime or mime in {"application/octet-stream", "application/x-octet-stream", "binary/octet-stream"}:
         return False
+    if ext in {".mp4", ".m4a", ".webm", ".mov", ".mkv", ".ogg"} and mime.startswith(("audio/", "video/")):
+        return False  # Multi-track container metadata alone cannot identify its content type.
     expected = _EXACT_MIME.get(ext)
     if expected is not None:
         return mime not in expected
@@ -607,7 +656,12 @@ async def check_file(bot, message, vt_key: str = "") -> FileResult:
     normalized = _normalized_filename(name)
     ext = PurePosixPath(normalized).suffix
     result = FileResult(name=name, size=size, ext=ext, mime=mime)
-    if _invisible(name) or name.rstrip(" .") != name or "/" in name or "\\" in name or unicodedata.normalize("NFKC", name) != name:
+    unicode_normalized = unicodedata.normalize("NFKC", name)
+    raw_name = name.replace("\\", "/").split("/")[-1].rstrip(" .").lower()
+    suffix_changed = PurePosixPath(raw_name).suffix != ext
+    introduced_separator = any(c in unicode_normalized and c not in name for c in ("/", "\\"))
+    if (_invisible(name) or name.rstrip(" .") != name or "/" in name or "\\" in name
+            or suffix_changed or introduced_separator):
         result.flags.append(("warning", "file_visibility", {}))
     if ext in DANGEROUS_EXTS:
         result.flags.append(("critical", "bad_ext", {"ext": ext}))
@@ -634,8 +688,8 @@ async def check_file(bot, message, vt_key: str = "") -> FileResult:
             with _BoundedBuffer() as buf:
                 await asyncio.wait_for(bot.download(doc.file_id, destination=buf), timeout=FILE_TIMEOUT)
                 data = buf.getvalue()
-                if advertised_size is not None and size and len(data) != size:
-                    raise ValueError("File size differs from metadata")
+                if len(data) > MAX_DOWNLOAD or (advertised_size is not None and size and len(data) != size):
+                    raise ValueError("File size differs from limit or metadata")
                 result.sha256 = hashlib.sha256(data).hexdigest()
                 result.downloaded = True
         except Exception:
@@ -643,10 +697,10 @@ async def check_file(bot, message, vt_key: str = "") -> FileResult:
         if result.sha256:
             try:
                 async with httpx.AsyncClient(headers={"User-Agent": USER_AGENT}, follow_redirects=False, timeout=FILE_TIMEOUT) as client:
-                    stats = await _vt_hash(client, result.sha256, vt_key)
+                    stats = await _bounded_provider(_vt_hash(client, result.sha256, vt_key), FILE_TIMEOUT)
                 if stats:
                     result.vt_stats = stats
-                    malicious = _count(stats.get("malicious"))
+                    malicious = _count(stats.get("malicious")) + _count(stats.get("phishing"))
                     suspicious = _count(stats.get("suspicious"))
                     if malicious or suspicious:
                         result.flags.append(("critical" if malicious else "warning", "vt_file", {"n": malicious + suspicious}))

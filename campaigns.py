@@ -16,7 +16,7 @@ import storage
 router = Router()
 logger = logging.getLogger(__name__)
 ASSETS = Path(__file__).parent / "assets"
-PENDING: dict[int, tuple[str, str, float]] = {}
+PENDING: dict[int, tuple[str, str, float, int, tuple[int, ...]]] = {}
 TASKS: set[asyncio.Task] = set()
 # One local in-process dispatch lock; one production replica. Confirmations are non-replayable.
 ACTIVE = False
@@ -40,6 +40,16 @@ TEMPLATES = {
     "news": ("campaign_news", ("AntiScam: что нового", "Загляни в обновлённое меню, выбери проверку или открой центр безопасности. Мы продолжаем улучшать бота."), ("AntiScam: what's new", "Explore the updated menu, choose a check or open the Safety Center. We're continuing to improve the bot."), ("AntiScam: що нового", "Зазирни в оновлене меню, обери перевірку чи відкрий центр безпеки. Ми продовжуємо вдосконалювати бота."), ("AntiScam: novedades", "Explora el menú actualizado, elige una comprobación o abre el centro de seguridad. Seguimos mejorando el bot.")),
     "support": ("about", ("Есть вопрос или идея?", "Открой поддержку прямо в AntiScam. Расскажи, что не получается или чего не хватает."), ("A question or idea?", "Open support directly in AntiScam. Tell us what isn't working or what you'd like to see."), ("Є запитання чи ідея?", "Відкрий підтримку в AntiScam. Розкажи, що не працює чи чого бракує."), ("¿Una pregunta o una idea?", "Abre el soporte en AntiScam. Cuéntanos qué no funciona o qué te gustaría ver.")),
 }
+CATEGORIES = {
+    "checks": ("Проверки", ("daily", "links", "files", "qr", "scam")),
+    "safety": ("Безопасность", ("chat", "codes", "account", "guide", "quiz", "privacy")),
+    "plans": ("Premium и приглашения", ("premium", "referral", "free")),
+    "news": ("Новости и поддержка", ("news", "support")),
+}
+CTA = {"daily":"screen:link", "links":"screen:link", "files":"screen:file", "qr":"screen:qr",
+       "chat":"screen:connect", "codes":"screen:safety", "scam":"screen:scam", "account":"screen:safety",
+       "premium":"premium", "referral":"invite", "free":"screen:menu", "guide":"screen:guide",
+       "quiz":"quiz:0:0", "privacy":"screen:privacy", "news":"menu_new", "support":"support:home"}
 LANGS = {"ru": 1, "en": 2, "uk": 3, "es": 4}
 LABELS = {
     "ru": ("Открыть AntiScam", "Отключить новости", "Новости AntiScam", "Получать советы и новости?", "Подписаться", "Вы подписаны на новости.", "Новости выключены.", "Назад"),
@@ -93,6 +103,15 @@ async def recipients():
     return await storage._rows("SELECT u.id,u.lang FROM users u JOIN campaign_subscribers c ON u.id=c.user_id WHERE u.verified=1 AND c.opted_in=1 ORDER BY u.id")
 
 
+async def recipient_language(user_id):
+    rows = await storage._rows("SELECT u.lang FROM users u JOIN campaign_subscribers c ON u.id=c.user_id WHERE u.id=? AND u.verified=1 AND c.opted_in=1",user_id)
+    return _lang(rows[0][0]) if rows else None
+
+
+def cancel_pending(user_id):
+    PENDING.pop(user_id, None)
+
+
 @router.callback_query(F.data.in_({"campaigns:news", "campaigns:on", "campaigns:off"}))
 async def news(call: CallbackQuery, lang: str):
     if not _private(call):
@@ -100,6 +119,7 @@ async def news(call: CallbackQuery, lang: str):
     await call.answer()
     t = LABELS[_lang(lang)]
     uid = call.from_user.id
+    cancel_pending(uid)
     if call.data in ("campaigns:on", "campaigns:off"):
         await set_news(uid, call.data.endswith(":on"))
     enabled = await has_news(uid)
@@ -113,9 +133,23 @@ async def home(call: CallbackQuery):
         await call.answer("Нет доступа", show_alert=True); return
     PENDING.pop(call.from_user.id, None)
     await call.answer()
-    rows = [[(value[1][0], f"campaigns:preview:{key}")] for key,value in TEMPLATES.items()]
+    rows = [[(f"{name} · {len(keys)}", f"campaigns:category:{key}")] for key,(name,keys) in CATEGORIES.items()]
     rows.append([("Назад", "admin")])
     await call.message.answer(f"<b>Рассылки AntiScam</b>\n\n{len(TEMPLATES)} готовых шаблонов с картинками, на четырёх языках. Получат только пользователи, подписавшиеся на новости. Доступно: {len(await recipients())}.\n\nВыберите тему для предпросмотра; без подтверждения ничего не отправится.", reply_markup=_kb(*rows))
+
+
+@router.callback_query(F.data.startswith("campaigns:category:"))
+async def category(call: CallbackQuery):
+    if not _owner(call):
+        await call.answer("Нет доступа", show_alert=True); return
+    selected = CATEGORIES.get(call.data.rsplit(":",1)[-1])
+    if selected is None:
+        await call.answer("Тема не найдена", show_alert=True); return
+    cancel_pending(call.from_user.id)
+    await call.answer()
+    name, keys = selected
+    rows = [[(TEMPLATES[key][1][0], f"campaigns:preview:{key}")] for key in keys]
+    await call.message.answer(f"<b>Рассылки · {name}</b>\nВыберите шаблон.", reply_markup=_kb(*rows, [("Все темы", "campaigns:home")]))
 
 
 @router.callback_query(F.data.startswith("campaigns:preview:"))
@@ -127,23 +161,30 @@ async def preview(call: CallbackQuery):
         await call.answer("Шаблон не найден", show_alert=True); return
     await call.answer()
     token = secrets.token_urlsafe(12)
-    PENDING[call.from_user.id] = (key, token, time.monotonic()+600)
+    uid = call.from_user.id
+    cancel_pending(uid)
     picture, caption = render(key,"ru")
-    count = len(await recipients())
-    await call.message.answer_photo(FSInputFile(picture), caption=f"<b>ПРЕДПРОСМОТР</b> · получателей: {count}\n\n{caption}",
-                                    reply_markup=_kb([("Отправить подписчикам", f"campaigns:confirm:{token}")],[("Назад, не отправлять","campaigns:home")]))
+    planned = tuple(user_id for user_id,_ in await recipients())
+    if not planned:
+        markup = _kb([("Назад, нет получателей", "campaigns:home")])
+    else:
+        markup = _kb([(f"Отправить · до {len(planned)}", f"campaigns:confirm:{token}")],[("Назад, не отправлять","campaigns:home")])
+    sent = await call.message.answer_photo(FSInputFile(picture), caption=f"<b>ПРЕДПРОСМОТР</b> · получателей: {len(planned)}\n\n{caption}", reply_markup=markup)
+    if planned:
+        PENDING[uid] = (key, token, time.monotonic()+600, sent.message_id, planned)
 
 
-async def _deliver(bot: Bot, owner_id: int, key: str):
+async def _deliver(bot: Bot, owner_id: int, key: str, planned: tuple[int, ...]):
     global ACTIVE
     sent = skipped = 0
     try:
-        for uid, lang in await recipients():
-            if not await has_news(uid):
+        for uid in planned:
+            lang = await recipient_language(uid)
+            if lang is None:
                 skipped += 1; continue
-            lang = _lang(lang); t = LABELS[lang]
+            t = LABELS[lang]
             picture, caption = render(key,lang)
-            markup = _kb([(t[0],"menu_new")],[(t[1],"campaigns:off")])
+            markup = _kb([(t[0],CTA[key])],[(t[1],"campaigns:off")])
             for attempt in range(2):
                 try:
                     await bot.send_photo(uid, FSInputFile(picture), caption=caption, reply_markup=markup)
@@ -152,7 +193,7 @@ async def _deliver(bot: Bot, owner_id: int, key: str):
                     if attempt or e.retry_after > 300:
                         skipped += 1; break
                     await asyncio.sleep(e.retry_after+0.5)
-                    if not await has_news(uid):
+                    if await recipient_language(uid) is None:
                         skipped += 1; break
                 except TelegramAPIError:
                     skipped += 1; break
@@ -169,12 +210,15 @@ async def confirm(call: CallbackQuery, bot: Bot):
     global ACTIVE
     if not _owner(call):
         await call.answer("Нет доступа", show_alert=True); return
-    pending = PENDING.pop(call.from_user.id,None)
-    if not pending or pending[1] != call.data.rsplit(":",1)[-1] or pending[2] < time.monotonic():
+    uid = call.from_user.id
+    pending = PENDING.get(uid)
+    if (not pending or pending[1] != call.data.rsplit(":",1)[-1]
+            or pending[2] < time.monotonic() or pending[3] != call.message.message_id):
         await call.answer("Предпросмотр устарел. Откройте шаблон снова.",show_alert=True); return
     if ACTIVE:
         await call.answer("Другая рассылка ещё выполняется.",show_alert=True); return
+    PENDING.pop(uid, None)
     ACTIVE = True
-    task = asyncio.create_task(_deliver(bot,call.from_user.id,pending[0])); TASKS.add(task)
+    task = asyncio.create_task(_deliver(bot,uid,pending[0],pending[4])); TASKS.add(task)
     await call.answer("Рассылка запущена")
     task.add_done_callback(TASKS.discard)

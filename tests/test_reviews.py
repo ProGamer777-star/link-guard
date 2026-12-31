@@ -2,6 +2,8 @@
 import tempfile
 import time
 import unittest
+import re
+from html import unescape
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -222,6 +224,168 @@ class ReviewTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("reviews:write",[b.callback_data for b in buttons(outsider.sent[-1].markup)])
         await outsider.click("reviews:write")
         self.assertIsNone(reviews.sessions.get(SECOND,"rate"))
+
+    async def test_paginated_distribution_includes_pending_hidden_and_rating_only(self):
+        base=time.time()
+        for i in range(12):
+            uid=BUYER+i
+            await self.purchase(uid)
+            rating=i%5+1
+            body="Consented experience" if i%3 else ""
+            self.assertTrue(await reviews._save_confirmed(uid,rating,body,base+i))
+        rows=await storage._rows("SELECT user_id,id,revision FROM premium_reviews WHERE text_state='pending' ORDER BY updated_at")
+        self.assertTrue(await reviews._moderate(OWNER,rows[0][1],rows[0][2],"show"))
+        self.assertTrue(await reviews._moderate(OWNER,rows[-1][1],rows[-1][2],"hide"))
+        combined=[]
+        for page in range(3):
+            counts,total,items=await reviews.public_page(page)
+            self.assertEqual((counts,total),({1:3,2:3,3:2,4:2,5:2},12))
+            combined.extend(item.rating for item in items)
+            for item in items:
+                self.assertEqual(set(vars(item)),{"rating","text","paid"})
+        self.assertEqual(combined,[i%5+1 for i in reversed(range(12))])
+        self.assertEqual((await reviews.public_page(reviews.MAX_PAGE))[2],[])
+        public=Chat(9999999)
+        for lang,t in reviews.COPY.items():
+            # A stale or forged far-out page clamps to the actual last page before the SQL offset.
+            await public.click(f"reviews:page:{reviews.MAX_PAGE}",lang=lang)
+            msg=public.sent[-1]
+            self.assertIn(t["page_info"].format(page=3,pages=3,first=11,last=12,total=12),msg.text)
+            self.assertIn(t["order"],msg.text)
+            self.assertIn("5★  ■■□□□□□□□□  2 (16.7%)",msg.text)
+            self.assertIn("1★  ■■□□□□□□□□  3 (25.0%)",msg.text)
+            self.assertIn(t["public_no_text"],msg.text)
+            callbacks={b.callback_data for b in buttons(msg.markup)}
+            self.assertIn("reviews:page:1",callbacks)
+            self.assertNotIn("reviews:page:3",callbacks)
+            self.assertNotIn(str(BUYER),msg.text)
+        # Deleting the two rows on the last page must bring a stale page button back
+        # to the new final page, instead of unexpectedly resetting to the beginning.
+        for uid in (BUYER,BUYER+1):
+            self.assertTrue(await reviews._delete_own(uid,(await reviews.own_review(uid))[3]))
+        await public.click("reviews:page:2")
+        self.assertIn("Page 2 of 2",public.sent[-1].text)
+
+    async def test_private_my_review_and_keep_text_preserves_status(self):
+        await self.purchase(BUYER)
+        self.assertTrue(await reviews._save_confirmed(BUYER,1,"Initial experience",time.time()))
+        rid,revision=(await storage._rows("SELECT id,revision FROM premium_reviews"))[0]
+        self.assertTrue(await reviews._moderate(OWNER,rid,revision,"show"))
+        chat=Chat(BUYER)
+        outsider=Chat(SECOND)
+        await chat.click("reviews:home")
+        mine,home=chat.find("reviews:mine")
+        await outsider.click(mine)
+        self.assertNotIn(reviews.COPY["en"]["mine_title"],outsider.sent[-1].text)
+        await chat.click(mine,home)
+        self.assertIn("Your Premium review",chat.sent[-1].text)
+        self.assertIn("Initial experience",chat.sent[-1].text)
+        self.assertIn("Text published",chat.sent[-1].text)
+        await chat.click("reviews:write")
+        self.assertIn("Current rating: 1/5",chat.sent[-1].text)
+        row=chat.sent[-1]
+        rate=next(b.callback_data for b in buttons(row.markup) if b.callback_data.endswith(":4"))
+        await chat.click(rate,row.message)
+        self.assertIn("Initial experience",chat.sent[-1].text)
+        keep,prompt=chat.find("reviews:keep:")
+        await chat.click(keep,prompt)
+        publish,preview=chat.find("reviews:publish:")
+        self.assertIn("Initial experience",chat.sent[-1].text)
+        self.assertEqual((await reviews.own_review(BUYER))[:3],(1,"Initial experience","visible"))
+        await chat.click(publish,preview)
+        self.assertEqual((await reviews.own_review(BUYER))[:3],(4,"Initial experience","visible"))
+        self.assertIn("Review saved",chat.sent[-1].text)
+        self.assertIn("Text published",chat.sent[-1].text)
+        self.assertEqual((await reviews.public_page())[2][0].text,"Initial experience")
+        # A changed text requires fresh moderation; a hidden text never becomes visible
+        # just because the user changes their rating while retaining the same text.
+        self.assertTrue(await reviews._save_confirmed(BUYER,4,"Edited experience",time.time()))
+        self.assertEqual((await reviews.own_review(BUYER))[2],"pending")
+        self.assertEqual((await reviews.public_page())[2][0].text,"")
+        self.assertTrue(await reviews._moderate(OWNER,rid,(await reviews.own_review(BUYER))[3],"hide"))
+        self.assertTrue(await reviews._save_confirmed(BUYER,2,"Edited experience",time.time()))
+        self.assertEqual((await reviews.own_review(BUYER))[:3],(2,"Edited experience","hidden"))
+        self.assertEqual((await reviews.public_page())[0],{2:1})
+        self.assertTrue(await reviews._save_confirmed(BUYER,3,"",time.time()))
+        await chat.click("reviews:mine")
+        self.assertIn("Rating without text",chat.sent[-1].text)
+        self.assertNotIn("Edited experience",chat.sent[-1].text)
+
+    async def test_edit_preview_invalidated_by_moderation_or_deletion(self):
+        await self.purchase(BUYER)
+        self.assertTrue(await reviews._save_confirmed(BUYER,3,"Original experience",time.time()))
+        chat=Chat(BUYER)
+        await chat.click("reviews:write")
+        rate,row=chat.find("reviews:rate:")
+        await chat.click(rate,row)
+        keep,row=chat.find("reviews:keep:")
+        await chat.click(keep,row)
+        publish,preview=chat.find("reviews:publish:")
+        rid,revision=(await storage._rows("SELECT id,revision FROM premium_reviews"))[0]
+        self.assertTrue(await reviews._moderate(OWNER,rid,revision,"hide"))
+        call=await chat.click(publish,preview)
+        self.assertTrue(call.answer.await_args.kwargs.get("show_alert"))
+        self.assertEqual((await reviews.own_review(BUYER))[:3],(3,"Original experience","hidden"))
+        # Deleted review is not resurrected by a previously issued edit/consent preview.
+        await chat.click("reviews:write")
+        rate,row=chat.find("reviews:rate:")
+        await chat.click(rate,row)
+        keep,row=chat.find("reviews:keep:")
+        await chat.click(keep,row)
+        publish,preview=chat.find("reviews:publish:")
+        self.assertTrue(await reviews._delete_own(BUYER,(await reviews.own_review(BUYER))[3]))
+        await chat.click(publish,preview)
+        self.assertIsNone(await reviews.own_review(BUYER))
+        self.assertEqual((await reviews.public_page())[1],0)
+
+    async def test_full_page_fits_telegram_with_maximum_emoji_text(self):
+        body="😀"*reviews.MAX_TEXT
+        for i in range(reviews.PAGE_SIZE):
+            uid=BUYER+i
+            await self.purchase(uid)
+            self.assertTrue(await reviews._save_confirmed(uid,5,body,time.time()))
+            rid,revision=(await storage._rows("SELECT id,revision FROM premium_reviews WHERE user_id=?",uid))[0]
+            self.assertTrue(await reviews._moderate(OWNER,rid,revision,"show"))
+        buyer=Chat(BUYER)
+        for lang,t in reviews.COPY.items():
+            await buyer.click("reviews:home",lang=lang)
+            result=buyer.sent[-1]
+            # Telegram's message limit is applied after HTML parsing; astral code
+            # points take two UTF-16 code units, so check the conservative size too.
+            text=unescape(re.sub(r"<[^>]+>","",result.text))
+            self.assertLessEqual(len(text.encode("utf-16-le"))//2,4096,lang)
+            self.assertEqual(text.count("😀"),reviews.MAX_TEXT*reviews.PAGE_SIZE)
+            self.assertTrue(all(len(b.callback_data.encode())<=64 for b in buttons(result.markup)))
+
+    async def test_owner_queue_stays_on_current_page_after_moderating(self):
+        base=time.time()
+        for i in range(6):
+            uid=BUYER+i
+            await self.purchase(uid)
+            self.assertTrue(await reviews._save_confirmed(uid,i%5+1,"Feedback for Premium",base+i))
+        owner=Chat(OWNER)
+        await owner.click("reviews:modlist:pending:1")
+        current=owner.sent[-1]
+        self.assertIn("Page 2 of 2",current.text)
+        data,msg=owner.find("reviews:mod:show:")
+        self.assertTrue(data.endswith(":p:1"));self.assertLessEqual(len(data.encode()),64)
+        await owner.click(data,msg)
+        self.assertIn("Page 2 of 2",owner.sent[-1].text)
+        self.assertIn("Texts: 5",owner.sent[-1].text)
+        hide,msg=owner.find("reviews:mod:hide:")
+        await owner.click(hide,msg)
+        # Last pending page disappeared after moderation, so return to final valid page.
+        self.assertIn("Page 1 of 1",owner.sent[-1].text)
+        self.assertIn("Texts: 4",owner.sent[-1].text)
+        choices={b.callback_data for b in buttons(owner.sent[-1].markup)}
+        self.assertTrue({"reviews:modlist:pending:0","reviews:modlist:visible:0","reviews:modlist:hidden:0"}<=choices)
+        self.assertEqual((await reviews.public_page())[1],6)
+        # Older already-issued buttons without navigation context still work.
+        old_id,old_revision=(await storage._rows("SELECT id,revision FROM premium_reviews WHERE text_state='pending' LIMIT 1"))[0]
+        await owner.click(f"reviews:mod:show:{old_id}:{old_revision}")
+        self.assertEqual((await storage._rows("SELECT text_state FROM premium_reviews WHERE id=?",old_id))[0][0],"visible")
+        max_callback=f"reviews:mod:show:{2**63-1}:{'a'*16}:p:{reviews.MAX_PAGE}"
+        self.assertLessEqual(len(max_callback.encode()),64)
 
 
 class ReviewValidation(unittest.TestCase):

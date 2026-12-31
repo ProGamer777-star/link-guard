@@ -15,6 +15,7 @@ from aiogram.types import (
     KeyboardButtonRequestUsers, Message, ReplyKeyboardMarkup, ReplyKeyboardRemove,
 )
 
+import admin_overview
 import admin_roles
 import billing
 import payment_store
@@ -51,7 +52,7 @@ def kb(*rows) -> InlineKeyboardMarkup:
 
 
 BACK = [("⬅️ Админ-панель", "admin")]
-HOME = kb([("📊 Статистика", "admin:stats"), ("💳 Платежи", "admin:payments")],
+HOME = kb([("📊 Обзор", "admin:stats"), ("💳 Платежи", "admin:payments")],
           [("📣 Рассылка", "admin:broadcast"), ("🎁 Выдать Premium", "admin:grant")],
           [("👥 Доступ администраторов", "admin:roles")],
           [("📋 Шаблоны рассылок", "campaigns:home"), ("📨 Обращения", "support:owner")],
@@ -104,14 +105,23 @@ async def stats(call: CallbackQuery) -> None:
     if actor is None:
         return
     await call.answer()
-    s = await storage.stats()
+    try:
+        if admin_roles.is_owner(actor):
+            snapshot = await admin_overview.owner(actor)
+            text = admin_overview.format_owner(snapshot)
+            markup = kb([("🔄 Обновить обзор", "admin:stats")],
+                        [("📨 Обращения", "support:owner"), ("⭐ Отзывы", "reviews:owner")],
+                        [("👥 Доступ", "admin:roles"), ("📋 Шаблоны", "campaigns:home")],
+                        [("💳 Платежи", "admin:payments")], BACK)
+        else:
+            snapshot = await admin_overview.basic(actor)
+            text = admin_overview.format_basic(snapshot)
+            markup = kb(BACK)
+    except PermissionError:
+        return
     if not await admin_roles.is_admin(actor):
         return
-    text = (f"📊 <b>Статистика</b>\n\n👥 Пользователей: <b>{s['users']}</b>\n⭐ С Premium: <b>{s['premium']}</b>\n"
-            f"🔎 Проверок сегодня: <b>{s['today']}</b> от {s['active']} чел.")
-    if admin_roles.is_owner(actor):
-        text += f"\n💰 Звёзд за 30 дней: <b>{s['stars_month']}</b>\n💰 Всего: <b>{s['stars']}</b>"
-    await call.message.answer(text, reply_markup=kb(BACK))
+    await call.message.answer(text, reply_markup=markup)
 
 
 @router.callback_query(F.data == "admin:payments")
