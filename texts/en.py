@@ -111,7 +111,7 @@ T = {
         "bad_ext": "Dangerous file extension",
         "archive": "Archive: contents are not checked",
         "download_fail": "Could not download the file",
-        "too_big": "File is over 20 MB, not downloaded",
+        "too_big": "File is over 20 MB, not downloaded. Open the Mini App for larger files (up to 4 GB, SHA-256).",
         "vt_file": "VirusTotal found threats",
         "vt_clean": "VirusTotal: no detections for the known fingerprint",
         "file_unverified": "File contents not fully scanned",

@@ -28,6 +28,7 @@ import checker
 import consent
 import extras
 import history_export
+import file_context
 import payment_store
 from premium_texts import COPY as PREMIUM_TEXTS
 import safety_center
@@ -39,7 +40,9 @@ INDEX = Path(__file__).parent / "web" / "index.html"
 AUTH_MAX_AGE = 3600
 AUTH_LIMIT = 8192
 JSON_LIMIT = 64 * 1024
-UPLOAD_LIMIT = 10 * 1024 * 1024
+UPLOAD_LIMIT = 10 * 1024 * 1024  # QR and legacy small uploads
+HASH_FILE_LIMIT = 4 * 1024**3
+HASH_WORKER = INDEX.parent / "sha256-worker.js"
 FUTURE_SKEW = 30
 _BAD_PERCENT = re.compile(r"%(?![0-9a-fA-F]{2})")
 _KEY = re.compile(r"[a-zA-Z0-9_]{1,48}\Z")
@@ -138,7 +141,7 @@ async def secure_response(request, handler):
     response.headers["Content-Security-Policy"] = (
         "default-src 'none'; script-src 'self' 'unsafe-inline' https://telegram.org; "
         "style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; "
-        "connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; "
+        "connect-src 'self'; worker-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; "
         "frame-ancestors https://web.telegram.org https://*.telegram.org https://t.me")
     return response
 
@@ -164,7 +167,7 @@ class MiniApi:
         self.public_guard = AbuseGuard(limits=public_limits, max_keys=4)
 
     def actor(self, request) -> dict:
-        kind = ("heavy" if request.path in {"/api/check", "/api/upload"}
+        kind = ("heavy" if request.path in {"/api/check", "/api/upload", "/api/file/hash"}
                 else "light" if request.path == "/api/session" else "control")
         permit = self.public_guard.admit(None, None, kind=kind)
         if not permit.allowed:
@@ -237,7 +240,7 @@ class MiniApi:
         if not await billing.take_check(actor["id"]):
             raise ApiError(429, "quota_exhausted", "Дневной лимит проверок исчерпан.")
 
-    async def result(self, actor, flags, *, kind, target=None):
+    async def result(self, actor, flags, *, kind, target=None, details=None):
         # A lack of indicators in heuristic or passive checks is never proof of safety.
         levels = {flag["level"] for flag in flags}
         verdict = "danger" if "critical" in levels else "warning" if "warning" in levels else "unknown"
@@ -263,7 +266,7 @@ class MiniApi:
             await storage.add_check(actor["id"], target, verdict)
         return web.json_response({"verdict": verdict, "title": messages[verdict], "description": messages["description"],
                                   "flags": flags[:32], "account": await self.account(actor["id"]),
-                                  "history": await self.history(actor["id"], actor["lang"])})
+                                  "history": await self.history(actor["id"], actor["lang"]), **({"file": details} if details is not None else {})})
 
     async def check(self, request):
         actor = self.actor(request)
@@ -306,6 +309,68 @@ class MiniApi:
                 value = flag.text
             flags.append({"level": flag.level, "text": value[:300]})
         return flags
+
+    async def file_context(self, request):
+        actor = self.actor(request)
+        with self.admit(actor):
+            await self.ready(actor)
+            data = await json_body(request, {"token"})
+            context = file_context.contexts.get(actor["id"], data["token"])
+            if context is None:
+                raise ApiError(404, "file_context_expired", "Отчёт недоступен. Отправьте файл боту ещё раз.")
+            report = file_context.describe(context.result, actor["lang"])
+            return web.json_response({"file": report, "followup_available": not context.claimed})
+
+    async def check_file_hash(self, request):
+        actor = self.actor(request)
+        with self.admit(actor, "heavy"):
+            await self.ready(actor)
+            data = await json_body(request, {"name", "size", "mime", "sha256", "context"}, exact=False)
+            if not {"name", "size", "mime", "sha256"} <= data.keys():
+                raise invalid_request()
+            name, size, mime, digest = (data[key] for key in ("name", "size", "mime", "sha256"))
+            if (not isinstance(name, str) or not 1 <= len(name) <= 255
+                    or any(unicodedata.category(c) in {"Cs", "Cc"} for c in name)
+                    or type(size) is not int or not 0 <= size <= HASH_FILE_LIMIT
+                    or not isinstance(mime, str) or len(mime) > 100
+                    or not re.fullmatch(r"[a-zA-Z0-9.+_-]+/[a-zA-Z0-9.+_-]+", mime)
+                    or not isinstance(digest, str) or not _HASH.fullmatch(digest)):
+                raise invalid_request()
+            context = None
+            if "context" in data:
+                context = file_context.contexts.get(actor["id"], data["context"])
+                if context is None:
+                    raise ApiError(404, "file_context_expired", "Отчёт недоступен. Отправьте файл боту ещё раз.")
+                if not file_context.matches(context, name, size, digest):
+                    raise ApiError(400, "file_mismatch", "Выбранный файл не совпадает с исходным отчётом по имени, размеру или хэшу.")
+                if context.claimed:
+                    raise ApiError(409, "file_context_used", "Подробная проверка уже начата. Для новой проверки выберите другой файл.")
+                # The original private chat check already consumed quota. One follow-up
+                # can complete it; claim synchronously before provider/network awaits.
+                context.claimed = True
+            else:
+                await self.reserve_quota(actor)
+            checked = await checker.check_file_hash(name, size, mime.lower(), digest, self.vt_key)
+            lang = actor["lang"]
+            labels = TEXTS[lang]["file_flags"]
+            flags = [{"level": level, "text": labels.get(code, code).format(**meta)}
+                     for level, code, meta in checked.flags]
+            info = {"ru": "SHA-256 рассчитан на устройстве; файл не загружался. Проверены метаданные и доступная репутация хэша.",
+                    "en": "SHA-256 computed on your device; file not uploaded. Metadata and available hash reputation checked.",
+                    "uk": "SHA-256 обчислено на пристрої; файл не завантажувався. Перевірено метадані й доступну репутацію хешу.",
+                    "es": "SHA-256 calculado en tu dispositivo; el archivo no se subió. Se revisaron metadatos y reputación disponible del hash."}[lang]
+            flags.append({"level": "info", "text": info})
+            if not checked.vt_stats:
+                flags.append({"level": "warning", "text": {"ru": "Репутация SHA-256 недоступна; проверка ограничена метаданными.",
+                    "en": "SHA-256 reputation unavailable; only metadata could be evaluated.",
+                    "uk": "Репутація SHA-256 недоступна; оцінено лише метадані.",
+                    "es": "Reputación SHA-256 no disponible; solo se evaluaron metadatos."}[lang]})
+            target, _kind = history_export.sanitize_target(name)
+            response = await self.result(actor, flags, kind="file", target=target or TEXTS[lang]["d_unknown"],
+                                         details=file_context.describe(checked, lang))
+            if context is not None:
+                context.result = checked
+            return response
 
     async def upload(self, request):
         actor = self.actor(request)
@@ -447,6 +512,10 @@ async def index(_request):
     return web.FileResponse(INDEX)
 
 
+async def hash_worker(_request):
+    return web.FileResponse(HASH_WORKER, headers={"Content-Type": "application/javascript"})
+
+
 async def health(_request):
     return web.json_response({"status": "ok"})
 
@@ -456,9 +525,12 @@ def create_app(bot, token, *, bot_username="AntiScaming22_bot", sb_key="", vt_ke
     app = web.Application(client_max_size=UPLOAD_LIMIT, middlewares=[secure_response])
     app.router.add_get("/", index)
     app.router.add_get("/healthz", health)
+    app.router.add_get("/sha256-worker.js", hash_worker)
     app.router.add_post("/api/session", api.session)
     app.router.add_post("/api/check", api.check)
     app.router.add_post("/api/upload", api.upload)
+    app.router.add_post("/api/file/hash", api.check_file_hash)
+    app.router.add_post("/api/file/context", api.file_context)
     app.router.add_post("/api/settings", api.change_settings)
     app.router.add_post("/api/history/clear", api.clear_history)
     app.router.add_post("/api/invoice", api.invoice)

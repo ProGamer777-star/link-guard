@@ -36,6 +36,7 @@ import consent
 import branding
 import campaigns
 import history_export
+import file_context
 import menu_ui
 import reviews
 import support_tickets
@@ -557,7 +558,12 @@ def format_file_result(r: FileResult, lang: str) -> str:
     t = TEXTS[lang]
     head = [f"<b>{t[verdict_of({level for level, _, _ in r.flags})]}</b>",
             f"<code>{escape(r.name[:100])}</code>"]
-    reasons = [reason_line(t, t["file_flags"][code], code) for _, code, _ in r.flags
+    _, size_label, type_label = file_context.LABELS[lang]
+    if r.size >= 0:
+        head.append(f"{size_label}: {r.size / 1024**2:.2f} MiB ({r.size:,} B)")
+    if r.mime:
+        head.append(f"{type_label}: {escape(file_context.clean_mime(r.mime))}")
+    reasons = [reason_line(t, t["file_flags"][code].format(**meta), code) for _, code, meta in r.flags
                if code in t["file_flags"]]
     return build_caption(head, reasons, [])
 
@@ -639,7 +645,7 @@ async def reports(bot: Bot, message: Message, lang: str):
     if media:
         result = await check_file(bot, message, VT_KEY)
         yield (verdict_of({level for level, _, _ in result.flags}), file_is_suspicious(result),
-               format_file_result(result, lang), result.name, None)
+               format_file_result(result, lang), result.name, result)
     signs = scam_signs(message.text or message.caption)
     if signs:
         yield ("warning", True, build_caption(
@@ -1281,7 +1287,12 @@ async def _process_checks(message: Message, bot: Bot, lang: str, private: bool) 
                 await send_sticker(message, verdict)
                 first = False
         buttons = markup
-        if private and result and not result.official:
+        if private and isinstance(result, FileResult) and miniapp_url:
+            token = file_context.contexts.put(message.from_user.id, result)
+            buttons = keyboard([(TEXTS[lang]["btn_menu"], "menu_new")])
+            buttons.inline_keyboard.insert(0, [InlineKeyboardButton(
+                text=file_context.LABELS[lang][0], web_app=WebAppInfo(url=miniapp_url + "?file=" + token))])
+        elif private and isinstance(result, CheckResult) and not result.official:
             t = TEXTS[lang]
             buttons = keyboard([(t["btn_details"], f"details:{remember(result, message.from_user.id)}")], [(t["btn_menu"], "menu_new")])
         await send_picture(message.answer_photo, lang, verdict, text, buttons)

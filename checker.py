@@ -645,14 +645,7 @@ def _finish_file(result: FileResult) -> FileResult:
     return result
 
 
-async def check_file(bot, message, vt_key: str = "") -> FileResult:
-    doc = next((getattr(message, field, None) for field in ("document", "video", "audio", "voice", "animation") if getattr(message, field, None)), None)
-    if not doc:
-        return _finish_file(FileResult(name=""))
-    name = str(getattr(doc, "file_name", None) or "unknown")
-    advertised_size = getattr(doc, "file_size", 0)
-    size = advertised_size if type(advertised_size) is int and advertised_size >= 0 else 0
-    mime = str(getattr(doc, "mime_type", "") or "").lower().split(";", 1)[0].strip()
+def _file_metadata(name: str, size: int, mime: str, *, has_name=True) -> FileResult:
     normalized = _normalized_filename(name)
     ext = PurePosixPath(normalized).suffix
     result = FileResult(name=name, size=size, ext=ext, mime=mime)
@@ -673,13 +666,52 @@ async def check_file(bot, message, vt_key: str = "") -> FileResult:
         result.flags.append(("info", "media", {}))
     elif ext in DOC_EXTS:
         result.flags.append(("info", "doc", {}))
-    elif getattr(doc, "file_name", None):
+    elif has_name:
         result.flags.append(("warning", "unknown_ext", {}))
     suffixes = PurePosixPath(normalized).suffixes
     if len(suffixes) > 1 and ext in DANGEROUS_EXTS and any(s in MEDIA_EXTS | DOC_EXTS for s in suffixes[:-1]):
         result.flags.append(("warning", "double_ext", {}))
     if _mime_mismatch(ext, mime):
         result.flags.append(("warning", "mime_mismatch", {}))
+    return result
+
+
+async def _apply_file_hash_reputation(result: FileResult, vt_key: str) -> None:
+    if result.sha256 and vt_key:
+        try:
+            async with httpx.AsyncClient(headers={"User-Agent": USER_AGENT}, follow_redirects=False, timeout=FILE_TIMEOUT) as client:
+                stats = await _bounded_provider(_vt_hash(client, result.sha256, vt_key), FILE_TIMEOUT)
+            if stats:
+                result.vt_stats = stats
+                malicious = _count(stats.get("malicious")) + _count(stats.get("phishing"))
+                suspicious = _count(stats.get("suspicious"))
+                if malicious or suspicious:
+                    result.flags.append(("critical" if malicious else "warning", "vt_file", {"n": malicious + suspicious}))
+                elif _count(stats.get("harmless")) or _count(stats.get("undetected")):
+                    result.flags.append(("info", "vt_clean", {}))
+        except Exception:
+            pass
+
+
+async def check_file_hash(name: str, size: int, mime: str, sha256: str, vt_key: str = "") -> FileResult:
+    """Check client-computed SHA-256 without receiving or executing the original file."""
+    if not isinstance(sha256, str) or not re.fullmatch(r"[a-f0-9]{64}", sha256):
+        raise ValueError("Invalid SHA-256")
+    result = _file_metadata(name, size, mime)
+    result.sha256 = sha256
+    await _apply_file_hash_reputation(result, vt_key)
+    return _finish_file(result)
+
+
+async def check_file(bot, message, vt_key: str = "") -> FileResult:
+    doc = next((getattr(message, field, None) for field in ("document", "video", "audio", "voice", "animation") if getattr(message, field, None)), None)
+    if not doc:
+        return _finish_file(FileResult(name=""))
+    name = str(getattr(doc, "file_name", None) or "unknown")
+    advertised_size = getattr(doc, "file_size", 0)
+    size = advertised_size if type(advertised_size) is int and advertised_size >= 0 else 0
+    mime = str(getattr(doc, "mime_type", "") or "").lower().split(";", 1)[0].strip()
+    result = _file_metadata(name, size, mime, has_name=bool(getattr(doc, "file_name", None)))
     if size > MAX_DOWNLOAD:
         result.flags.append(("warning", "too_big", {}))
     elif vt_key:
@@ -694,18 +726,5 @@ async def check_file(bot, message, vt_key: str = "") -> FileResult:
                 result.downloaded = True
         except Exception:
             result.flags.append(("warning", "download_fail", {}))
-        if result.sha256:
-            try:
-                async with httpx.AsyncClient(headers={"User-Agent": USER_AGENT}, follow_redirects=False, timeout=FILE_TIMEOUT) as client:
-                    stats = await _bounded_provider(_vt_hash(client, result.sha256, vt_key), FILE_TIMEOUT)
-                if stats:
-                    result.vt_stats = stats
-                    malicious = _count(stats.get("malicious")) + _count(stats.get("phishing"))
-                    suspicious = _count(stats.get("suspicious"))
-                    if malicious or suspicious:
-                        result.flags.append(("critical" if malicious else "warning", "vt_file", {"n": malicious + suspicious}))
-                    elif _count(stats.get("harmless")) or _count(stats.get("undetected")):
-                        result.flags.append(("info", "vt_clean", {}))
-            except Exception:
-                pass
+        await _apply_file_hash_reputation(result, vt_key)
     return _finish_file(result)

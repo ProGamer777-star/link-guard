@@ -111,7 +111,7 @@ T = {
         "bad_ext": "Extensión de archivo peligrosa",
         "archive": "Comprimido: no se revisa el contenido",
         "download_fail": "No se pudo descargar",
-        "too_big": "Más de 20 MB, no se descargó",
+        "too_big": "Más de 20 MB, no se descargó. Abre la Mini App para archivos de hasta 4 GB (SHA-256).",
         "vt_file": "VirusTotal encontró amenazas",
         "vt_clean": "VirusTotal: sin detecciones para la huella conocida",
         "file_unverified": "Contenido del archivo no comprobado por completo",

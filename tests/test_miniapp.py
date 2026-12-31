@@ -195,3 +195,92 @@ class MiniApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(resp.status,200)
         self.assertEqual(data["history"],[])
         self.assertEqual(len((await storage.history(BOB))[1]),1)
+
+    async def test_hash_only_accepts_large_files_without_upload_and_rejects_over_limit(self):
+        digest = hashlib.sha256(b"synthetic").hexdigest()
+        body = {"name":"archive.zip","size":miniapp.HASH_FILE_LIMIT,"mime":"application/zip","sha256":digest}
+        resp,data = await self.request("/api/file/hash",json=body)
+        self.assertEqual(resp.status,200)
+        self.assertEqual(data["verdict"],"warning")
+        self.assertEqual(await storage.used_today(ALICE),1)
+        self.assertEqual((await storage.history(ALICE))[1][0][0],"archive.zip")
+        self.assertEqual(data["file"]["sha256"],digest)
+        self.assertNotIn(digest,json.dumps(data["history"]))
+        oversized={**body,"size":miniapp.HASH_FILE_LIMIT+1}
+        resp,_=await self.request("/api/file/hash",json=oversized)
+        self.assertEqual(resp.status,400)
+        resp,_=await self.request("/api/file/hash",json={**body,"sha256":"bad"})
+        self.assertEqual(resp.status,400)
+        self.assertEqual(await storage.used_today(ALICE),1)
+        resp,_=await self.request("/api/file/hash",BOB,json=body)
+        self.assertEqual(resp.status,403)
+        self.assertEqual(await storage.used_today(BOB),0)
+
+    async def test_hash_only_uses_exact_digest_for_reputation(self):
+        digest=hashlib.sha256(b"offline fixture").hexdigest()
+        body={"name":"document.txt","size":2*1024**3,"mime":"text/plain","sha256":digest}
+        bot=AsyncMock()
+        async with TestClient(TestServer(miniapp.create_app(bot,TOKEN,vt_key="synthetic-key"))) as client:
+            with patch.object(checker.httpx,"AsyncClient",return_value=AsyncMock()), patch.object(checker,"_vt_hash",AsyncMock(return_value={"malicious":2,"suspicious":0,"phishing":0})) as lookup:
+                r=await client.post("/api/file/hash",headers={"Authorization":"tma "+signed()},json=body)
+                self.assertEqual(r.status,200)
+                data=await r.json()
+            self.assertEqual(data["verdict"],"danger")
+            self.assertEqual(lookup.await_args.args[1],digest)
+            self.assertFalse(bot.download.called)
+            self.assertEqual(data["file"]["sha256"],digest)
+            self.assertNotIn(digest,json.dumps(data["history"]))
+        self.assertEqual(await storage.used_today(ALICE),1)
+
+    async def test_hash_worker_is_served_with_worker_csp(self):
+        response=await self.client.get("/sha256-worker.js")
+        self.assertEqual(response.status,200)
+        self.assertIn("javascript",response.headers["Content-Type"])
+        self.assertIn("worker-src 'self'",response.headers["Content-Security-Policy"])
+        self.assertGreater(len(await response.read()),1000)
+
+    async def test_chat_file_context_is_private_and_view_does_not_consume_quota(self):
+        import file_context
+        digest = hashlib.sha256(b"synthetic").hexdigest()
+        result = checker.FileResult(name="notice.pdf",size=9,mime="application/pdf",ext=".pdf",
+                                    sha256=digest,flags=[("warning","file_unverified",{})])
+        with patch.object(file_context,"contexts",file_context.Contexts()):
+            await billing.take_check(ALICE)
+            token = file_context.contexts.put(ALICE,result)
+            resp,data = await self.request("/api/file/context",json={"token":token})
+            self.assertEqual(resp.status,200)
+            self.assertEqual(data["file"]["sha256"],digest)
+            self.assertFalse(data["file"]["requires_selection"])
+            self.assertEqual(await storage.used_today(ALICE),1)
+            await consent.record_decision(BOB,True)
+            resp,data = await self.request("/api/file/context",BOB,json={"token":token})
+            self.assertEqual(resp.status,404)
+            self.assertNotIn("notice.pdf",json.dumps(data))
+            body={"name":"notice.pdf","size":9,"mime":"application/pdf","sha256":"0"*64,"context":token}
+            resp,_=await self.request("/api/file/hash",json=body)
+            self.assertEqual(resp.status,400)
+            self.assertEqual(await storage.used_today(ALICE),1)
+            resp,data=await self.request("/api/file/hash",json={**body,"sha256":digest})
+            self.assertEqual(resp.status,200)
+            self.assertEqual(data["file"]["sha256"],digest)
+            self.assertEqual(await storage.used_today(ALICE),1)
+            resp,_=await self.request("/api/file/hash",json={**body,"sha256":digest})
+            self.assertEqual(resp.status,409)
+
+    async def test_large_chat_context_checks_name_and_size_before_quota(self):
+        import file_context
+        with patch.object(file_context,"contexts",file_context.Contexts()):
+            result=checker.FileResult(name="large.zip",size=2*1024**3,mime="application/zip",
+                                      ext=".zip",flags=[("warning","too_big",{})])
+            await billing.take_check(ALICE)
+            token=file_context.contexts.put(ALICE,result)
+            resp,data=await self.request("/api/file/context",json={"token":token})
+            self.assertEqual(resp.status,200)
+            self.assertTrue(data["file"]["requires_selection"])
+            body={"name":"different.zip","size":result.size,"mime":"application/zip","sha256":"a"*64,"context":token}
+            resp,_=await self.request("/api/file/hash",json=body)
+            self.assertEqual(resp.status,400)
+            self.assertEqual(await storage.used_today(ALICE),1)
+            resp,data=await self.request("/api/file/hash",json={**body,"name":result.name})
+            self.assertEqual(resp.status,200)
+            self.assertEqual(data["file"]["size"],result.size)
