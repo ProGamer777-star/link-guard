@@ -737,6 +737,24 @@ def inspect_file_bytes(result, data):
     except (subprocess.SubprocessError, OSError, ValueError, TypeError, KeyError):
         report = archive_scan.Inspection()
         report.issue("scan_limit")
+    _apply_inspection(result, report)
+
+
+def inspect_file_path(result, path, disk_budget):
+    # File descriptor input is a private server-generated path, never a user path.
+    try:
+        completed = subprocess.run([sys.executable, str(Path(__file__).with_name("large_archive_worker.py")), str(path), result.name[:255], str(disk_budget)],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=125,
+            env={"PATH": os.defpath, "LANG": "C.UTF-8", "PYTHONIOENCODING": "utf-8"}, check=True)
+        raw=json.loads(completed.stdout)
+        raw["issues"]=set(raw["issues"]);raw["finding_codes"]=set(raw["finding_codes"])
+        report=archive_scan.Inspection(**raw)
+    except (subprocess.SubprocessError,OSError,ValueError,TypeError,KeyError):
+        report=archive_scan.Inspection();report.issue("scan_limit")
+    _apply_inspection(result,report)
+
+
+def _apply_inspection(result, report):
     result.inspection = report
     result.flags = [flag for flag in result.flags if flag[1] != "archive"]
     if report.archives:

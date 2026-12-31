@@ -33,6 +33,7 @@ import checker
 import consent
 import extras
 import history_export
+import large_upload
 import file_context
 import payment_store
 from premium_texts import COPY as PREMIUM_TEXTS
@@ -154,6 +155,8 @@ async def secure_response(request, handler):
         response = web.json_response({"error": exc.code, "message": exc.message}, status=exc.status)
         if exc.retry_after is not None:
             response.headers["Retry-After"] = str(exc.retry_after)
+    except large_upload.UploadError as exc:
+        response = web.json_response({"error": exc.code, "message": exc.message}, status=exc.status)
     except web.HTTPException as exc:
         response = web.json_response({"error": "invalid_request", "message": "Запрос не поддерживается."}, status=exc.status)
     except Exception as exc:
@@ -185,6 +188,8 @@ class MiniApi:
         self.sb_key, self.vt_key = sb_key, vt_key
         self.captcha = captcha if captcha is not None else CaptchaGuard()
         self.on_referral = on_referral
+        self.uploads = large_upload.Uploads()
+        logger.info("Mini App large file content limit: %d bytes", self.uploads.limit)
         # Independent bounded lanes keep web bursts from exhausting the bot's own update slots.
         self.guard = AbuseGuard()
         # One anonymous/global budget per lane, not keyed to IP or caller-supplied forwarding
@@ -195,8 +200,8 @@ class MiniApi:
         self.public_guard = AbuseGuard(limits=public_limits, max_keys=4)
 
     def actor(self, request) -> dict:
-        kind = ("heavy" if request.path in {"/api/check", "/api/upload", "/api/file/hash"}
-                else "light" if request.path == "/api/session" else "control")
+        kind = ("heavy" if request.path in {"/api/check", "/api/upload", "/api/file/hash", "/api/file/large/start", "/api/file/large/finish"}
+                else "light" if request.path in {"/api/session", "/api/file/large/chunk"} else "control")
         permit = self.public_guard.admit(None, None, kind=kind)
         if not permit.allowed:
             raise ApiError(429, "rate_limited", "Слишком много запросов. Подождите немного.",
@@ -257,7 +262,7 @@ class MiniApi:
             verified, accepted = await self.status(actor)
             result = {"user": actor, "verified": verified, "accepted": accepted,
                       "account": None, "referral": None, "history": [], "plans": [], "settings": None,
-                      "is_admin": False, "bot_link": self.bot_link}
+                      "is_admin": False, "bot_link": self.bot_link, "file_content_limit": max(FILE_UPLOAD_LIMIT,self.uploads.limit)}
             if verified and accepted:
                 uid = actor["id"]
                 referral = await storage.referral_progress(uid)
@@ -470,6 +475,103 @@ class MiniApi:
                 context.result = checked
             return response
 
+    async def large_start(self, request):
+        actor=self.actor(request)
+        with self.admit(actor,"heavy"):
+            await self.ready(actor)
+            data=await json_body(request,{"name","size","mime","context"},exact=False)
+            if not {"name","size","mime"}<=data.keys(): raise invalid_request()
+            name,size,mime=data["name"],data["size"],data["mime"]
+            if (not isinstance(name,str) or not 1<=len(name)<=255 or any(unicodedata.category(c) in {"Cs","Cc"} for c in name)
+                or type(size) is not int or size<=FILE_UPLOAD_LIMIT
+                or not isinstance(mime,str) or len(mime)>100 or not re.fullmatch(r"[a-zA-Z0-9.+_-]+/[a-zA-Z0-9.+_-]+",mime)):
+                raise invalid_request()
+            context_token=data.get("context")
+            context=None
+            if "context" in data:
+                context=file_context.contexts.get(actor["id"],context_token)
+                if context is None: raise ApiError(404,"file_context_expired","Отчёт недоступен. Отправьте файл боту ещё раз.")
+                if context.claimed: raise ApiError(409,"file_context_used","Подробная проверка уже начата.")
+                if not file_context.matches(context,name,size,context.result.sha256):
+                    raise ApiError(400,"file_mismatch","Файл не совпадает с исходным отчётом.")
+            u=self.uploads.start(actor["id"],name,size,mime.lower(),context_token)
+            u.context_snapshot=context
+            u.busy=True
+            try:
+                if context_token is None: await self.reserve_quota(actor)
+            except BaseException:
+                self.uploads.remove(u); raise
+            finally: u.busy=False
+            return web.json_response({"token":u.token,"chunk_size":large_upload.CHUNK_SIZE,"size":u.size})
+
+    async def large_chunk(self, request):
+        actor=self.actor(request)
+        with self.admit(actor,"light"):
+            await self.ready(actor)
+            token=request.headers.get("X-Upload-Token","")
+            offset=request.headers.get("X-Upload-Offset","")
+            if request.content_type!="application/octet-stream" or not re.fullmatch(r"[0-9]{1,10}",offset): raise invalid_request()
+            u=self.uploads.get(actor["id"],token)
+            if u.busy: raise ApiError(409,"upload_busy","Сканер уже обрабатывает часть файла.")
+            u.busy=True
+            try:
+                data=await read_body(request,large_upload.CHUNK_SIZE,timeout=90)
+                task=asyncio.create_task(asyncio.to_thread(self.uploads.append,u,int(offset),data))
+                try: received=await asyncio.shield(task)
+                except asyncio.CancelledError:
+                    await task;raise
+                return web.json_response({"received":received})
+            finally: u.busy=False
+
+    async def large_cancel(self, request):
+        actor=self.actor(request)
+        with self.admit(actor,"control"):
+            data=await json_body(request,{"token"})
+            u=self.uploads.get(actor["id"],data["token"])
+            if u.busy: raise ApiError(409,"upload_busy","Подождите завершения текущей операции.")
+            self.uploads.remove(u)
+            return web.json_response({"cancelled":True})
+
+    async def large_finish(self, request):
+        actor=self.actor(request)
+        with self.admit(actor,"heavy"):
+            await self.ready(actor)
+            data=await json_body(request,{"token"})
+            u=self.uploads.get(actor["id"],data["token"])
+            if u.busy or u.received!=u.size: raise ApiError(409,"upload_incomplete","Загрузка ещё не завершена.")
+            u.busy=True
+            try:
+                digest=u.digest.hexdigest()
+                context=None
+                if u.context:
+                    # The linked private report was authorized at upload start. A slow
+                    # upload may outlive its menu token, but not its owner-bound job.
+                    context=u.context_snapshot
+                    if context is None: raise ApiError(404,"file_context_expired","Отчёт недоступен. Отправьте файл боту ещё раз.")
+                    if context.claimed: raise ApiError(409,"file_context_used","Подробная проверка уже начата.")
+                    if not file_context.matches(context,u.name,u.size,digest): raise ApiError(400,"file_mismatch","Файл не совпадает с исходным отчётом.")
+                    context.claimed=True
+                checked=checker._file_metadata(u.name,u.size,u.mime)
+                checked.sha256=digest;checked.downloaded=True
+                async with checker._FILE_GATE:
+                    task=asyncio.create_task(asyncio.to_thread(checker.inspect_file_path,checked,u.path,self.uploads.disk_budget))
+                    try: await asyncio.shield(task)
+                    except asyncio.CancelledError:
+                        await task;raise
+                # Delete all transient input and nested spools before external hash lookup.
+                self.uploads.remove(u)
+                await checker._apply_file_hash_reputation(checked,self.vt_key)
+                checked=checker._finish_file(checked)
+                lang=actor["lang"]
+                labels=TEXTS[lang]["file_flags"]
+                flags=[{"level":level,"text":labels.get(code,code).format(**meta)} for level,code,meta in checked.flags]
+                target,_kind=history_export.sanitize_target(u.name)
+                response=await self.result(actor,flags,kind="file",target=target or TEXTS[lang]["d_unknown"],details=file_context.describe(checked,lang))
+                if context is not None: context.result=checked
+                return response
+            finally:
+                self.uploads.remove(u)
+
     async def upload(self, request):
         actor = self.actor(request)
         with self.admit(actor, "heavy"):
@@ -590,14 +692,14 @@ def invalid_request():
     return ApiError(400, "invalid_request", "Проверьте параметры запроса.")
 
 
-async def read_body(request, limit):
+async def read_body(request, limit, *, timeout=15):
     if request.headers.get("Content-Encoding", "identity").lower() != "identity":
         raise invalid_request()
     if request.content_length is not None and request.content_length > limit:
         raise ApiError(413, "too_large", "Материал превышает допустимый размер.")
     result = bytearray()
     try:
-        async with asyncio.timeout(15):
+        async with asyncio.timeout(timeout):
             async for chunk in request.content.iter_chunked(64 * 1024):
                 if len(result) + len(chunk) > limit:
                     raise ApiError(413, "too_large", "Материал превышает допустимый размер.")
@@ -644,6 +746,19 @@ def create_app(bot, token, *, bot_username="AntiScaming22_bot", sb_key="", vt_ke
     app.router.add_post("/api/check", api.check)
     app.router.add_post("/api/upload", api.upload)
     app.router.add_post("/api/file/hash", api.check_file_hash)
+    app.router.add_post("/api/file/large/start", api.large_start)
+    app.router.add_post("/api/file/large/chunk", api.large_chunk)
+    app.router.add_post("/api/file/large/finish", api.large_finish)
+    app.router.add_post("/api/file/large/cancel", api.large_cancel)
+    async def uploads_lifecycle(_app):
+        task=asyncio.create_task(api.uploads.janitor())
+        try: yield
+        finally:
+            task.cancel()
+            try: await task
+            except asyncio.CancelledError: pass
+            if api.uploads.current and not api.uploads.current.busy: api.uploads.remove(api.uploads.current)
+    app.cleanup_ctx.append(uploads_lifecycle)
     app.router.add_post("/api/file/context", api.file_context)
     app.router.add_post("/api/settings", api.change_settings)
     app.router.add_post("/api/history/clear", api.clear_history)

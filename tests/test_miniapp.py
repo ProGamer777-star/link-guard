@@ -283,6 +283,55 @@ class MiniApiTests(unittest.IsolatedAsyncioTestCase):
             resp,_=await self.request("/api/upload",headers=headers,data=payload)
             self.assertEqual(resp.status,409)
 
+    async def test_large_upload_signed_owner_chunks_report_and_delete(self):
+        import io, zipfile, large_upload, file_context
+        # Real archive data larger than the original 20 MiB content cutoff.
+        buf=io.BytesIO()
+        with zipfile.ZipFile(buf,"w") as z:
+            with z.open("data.txt","w") as f:
+                for _ in range(21): f.write(b"A"*1024**2)
+        content=buf.getvalue()
+        await consent.record_decision(BOB,True)
+        with patch.object(file_context,"contexts",file_context.Contexts()):
+            token=file_context.contexts.put(ALICE,checker.FileResult(name="big.zip",size=len(content),ext=".zip",sha256=hashlib.sha256(content).hexdigest()))
+            resp,data=await self.request("/api/file/large/start",json={"name":"big.zip","size":len(content),"mime":"application/zip","context":token})
+            self.assertEqual(resp.status,200,data);up=data["token"]
+            headers={"X-Upload-Token":up,"X-Upload-Offset":"0","Content-Type":"application/octet-stream"}
+            resp,_=await self.request("/api/file/large/chunk",BOB,headers=headers,data=content[:large_upload.CHUNK_SIZE])
+            self.assertEqual(resp.status,404)
+            for i in range(0,len(content),large_upload.CHUNK_SIZE):
+                headers["X-Upload-Offset"]=str(i)
+                block=content[i:i+large_upload.CHUNK_SIZE]
+                resp,data=await self.request("/api/file/large/chunk",headers=headers,data=block)
+                self.assertEqual(resp.status,200,data);self.assertEqual(data["received"],i+len(block))
+            resp,data=await self.request("/api/file/large/finish",json={"token":up})
+            self.assertEqual(resp.status,200,data);self.assertEqual(data["verdict"],"safe")
+            self.assertEqual(data["file"]["sha256"],hashlib.sha256(content).hexdigest())
+            self.assertEqual(data["file"]["inspection"]["files"],1)
+            self.assertTrue(data["file"]["inspection"]["complete"])
+            self.assertEqual(await storage.used_today(ALICE),0)
+            resp,_=await self.request("/api/file/large/cancel",json={"token":up})
+            self.assertEqual(resp.status,404)
+
+    async def test_large_scan_keeps_session_responsive(self):
+        import asyncio, threading
+        started,release=threading.Event(),threading.Event()
+        original=checker.inspect_file_path
+        def delayed(*args):
+            started.set();release.wait(5);return original(*args)
+        with patch.object(miniapp,"FILE_UPLOAD_LIMIT",1),patch.object(checker,"inspect_file_path",delayed):
+            resp,data=await self.request("/api/file/large/start",json={"name":"note.txt","size":5,"mime":"text/plain"})
+            self.assertEqual(resp.status,200);token=data["token"]
+            resp,_=await self.request("/api/file/large/chunk",headers={"X-Upload-Token":token,"X-Upload-Offset":"0","Content-Type":"application/octet-stream"},data=b"hello")
+            self.assertEqual(resp.status,200)
+            task=asyncio.create_task(self.request("/api/file/large/finish",json={"token":token}))
+            try:
+                self.assertTrue(await asyncio.to_thread(started.wait,3))
+                resp,data=await asyncio.wait_for(self.request("/api/session",json={}),timeout=2)
+                self.assertEqual(resp.status,200);self.assertTrue(data["verified"])
+            finally:release.set()
+            resp,data=await task;self.assertEqual(resp.status,200);self.assertEqual(data["verdict"],"safe")
+
     async def test_clear_requires_explicit_true_and_never_touches_other_account(self):
         await storage.add_check(ALICE,"example.test","warning")
         await storage.add_check(BOB,"example.test","danger")

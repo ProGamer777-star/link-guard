@@ -1,4 +1,4 @@
-# AntiScam · Terms of use · 2026-12-31.3
+# AntiScam · Terms of use · 2026-12-31.4
 
 Platform references (not a substitute for these bot terms): [Telegram Bot Platform developer terms](https://telegram.org/tos/bot-developers) and [Telegram Stars for digital goods](https://core.telegram.org/bots/payments-stars).
 

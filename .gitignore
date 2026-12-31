@@ -1,3 +1,5 @@
 __pycache__/
 linkguard.db
 .env
+
+.antiscam-upload-cache/
