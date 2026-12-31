@@ -336,6 +336,10 @@ async def admission(handler, update: Update, data):
     if update.pre_checkout_query or (update.message and update.message.successful_payment) or update.business_connection:
         # Connection revocation must update the cache even when work slots are busy.
         return await handler(update, data)
+    # Connected conversations carry ordinary chat traffic too. Ignore messages
+    # without any locally detectable check material before spending a heavy slot.
+    if update.business_message and not checkable_content(update.business_message):
+        return None
     actual = update.callback_query or update.message or update.business_message or update.business_connection
     if actual is None:
         return await handler(update, data)
@@ -344,7 +348,10 @@ async def admission(handler, update: Update, data):
     chat = getattr(msg, "chat", None)
     uid = getattr(actor, "id", None)
     cid = getattr(chat, "id", None)
-    private = chat and chat.type == ChatType.PRIVATE and cid == uid and actor and not actor.is_bot
+    # A business update's private chat belongs to someone else's conversation.
+    # Never send throttling feedback into it or classify it as a bot command.
+    private = (not update.business_message and chat and chat.type == ChatType.PRIVATE
+               and cid == uid and actor and not actor.is_bot)
     kind = "heavy" if update.business_message else "light"
     if private:
         if isinstance(actual, CallbackQuery):
@@ -539,6 +546,13 @@ def image_of(message: Message):
     if doc and (doc.mime_type or "").startswith("image/"):
         return doc
     return None
+
+
+def checkable_content(message: Message) -> bool:
+    """Same local predicate for ordinary checks and passive business filtering."""
+    return bool(message.photo or message.document or message.video or message.audio
+                or message.voice or message.animation or message_urls(message)
+                or scam_signs(message.text or message.caption))
 
 
 async def url_report(url: str, lang: str):
@@ -1146,9 +1160,7 @@ async def on_message(message: Message, bot: Bot, lang: str) -> None:
     if private and await reviews.handle_input(message, lang):
         return
     explicit_text = private and safety_center.sessions.text_pending(message.from_user.id)
-    media = (message.photo or message.document or message.video or message.audio
-             or message.voice or message.animation)
-    if not explicit_text and not (media or message_urls(message) or scam_signs(message.text or message.caption)):
+    if not explicit_text and not checkable_content(message):
         if private:
             await send_screen(message, "menu", lang)
         return
@@ -1239,8 +1251,25 @@ async def get_connection(bot: Bot, connection_id: str):
         connections.move_to_end(connection_id)
         return cached[1]
     connection = await bot.get_business_connection(connection_id)
+    # A connection update can arrive while the Telegram lookup is pending.
+    # Prefer the newer event instead of resurrecting a revoked connection.
+    latest = connections.get(connection_id)
+    if latest is not None and latest is not cached:
+        return latest[1]
     cache_connection(connection)
     return connection
+
+
+def current_connection(connection):
+    # Fail closed if our bounded cache no longer contains this connection, or
+    # if Telegram has reported a revocation/owner change since processing began.
+    entry = connections.get(connection.id)
+    if not entry:
+        return None
+    current = entry[1]
+    if not current.is_enabled or current.user.id != connection.user.id:
+        return None
+    return current
 
 
 def should_notice(owner: int) -> bool:
@@ -1271,14 +1300,22 @@ async def on_connection(connection: BusinessConnection, bot: Bot) -> None:
 
 
 async def alert(bot: Bot, message: Message, connection, lang: str, verdict: str, text: str) -> None:
+    mode = await storage.get_alert_mode(connection.user.id)
+    connection = current_connection(connection)
+    if not connection:
+        return
     rights = connection.rights
     can_reply = rights.can_reply if rights else connection.can_reply
-    if can_reply and await storage.get_alert_mode(connection.user.id) == "chat":
+    if can_reply and mode == "chat":
         try:
             await send_picture(message.reply_photo, lang, verdict, text)
             return
         except TelegramAPIError:
             logger.warning("Cannot reply in a connected chat, alerting the owner")
+    # A revocation may arrive while a failed reply is being handled.
+    connection = current_connection(connection)
+    if not connection:
+        return
     header = TEXTS[lang]["from_chat"].format(name=escape(message.chat.full_name[:60]))
     # подпись не должна превысить лимит вместе с заголовком
     while len(header) + len(text) > 1020 and "\n" in text:
@@ -1300,20 +1337,34 @@ async def on_business_message(message: Message, bot: Bot) -> None:
     verified, lang = await storage.get_user(owner)
     lang = lang if lang in TEXTS else guess_lang(connection.user)
     if not verified or not await consent.has_accepted(owner):
-        if should_notice(owner):
+        if current_connection(connection) and should_notice(owner):
             with suppress(TelegramAPIError):
                 await bot.send_message(connection.user_chat_id, CAPTCHA_MESSAGES[lang]["required"])
         return
     if not await billing.is_premium(owner):
-        if should_notice(owner):
+        if current_connection(connection) and should_notice(owner):
             with suppress(TelegramAPIError):
                 await bot.send_message(connection.user_chat_id, TEXTS[lang]["chat_needs_premium"],
                                        reply_markup=keyboard([(TEXTS[lang]["btn_premium"], "premium")]))
         return
+    if not current_connection(connection):
+        return
     async for verdict, suspicious, text, target, _ in reports(bot, message, lang):
+        if not current_connection(connection):
+            return
         if suspicious:
+            # Consent and entitlement can change while a provider check is pending.
+            # Do not keep or alert on an obsolete result.
+            if not await consent.has_accepted(owner) or not await billing.is_premium(owner):
+                return
+            current = current_connection(connection)
+            if not current:
+                return
             await storage.add_check(owner, target, verdict)
-            await alert(bot, message, connection, lang, verdict, text)
+            current = current_connection(connection)
+            if not current:
+                return
+            await alert(bot, message, current, lang, verdict, text)
 
 
 # ---------- запуск ----------

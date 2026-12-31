@@ -168,6 +168,7 @@ class OnboardingIntegration(DispatcherFixture):
         await storage.grant_premium(uid, 1, "days")
         connection = BusinessConnection(id="offline-business", user=self.user(uid), user_chat_id=uid,
                                         date=datetime.now(timezone.utc), is_enabled=True)
+        main.cache_connection(connection)
         event = Message(message_id=self.session.allocate(), business_connection_id=connection.id,
                         chat=Chat(id=BOB, type="private"), from_user=self.user(BOB),
                         date=datetime.now(timezone.utc), text="https://example.test/")

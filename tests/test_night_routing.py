@@ -102,6 +102,7 @@ class DispatcherFixture(unittest.IsolatedAsyncioTestCase):
             patch.object(main, "bot_username", "offline_antiscam_bot"),
             patch.object(main, "file_ids", {}), patch.object(main, "captcha_state", CaptchaGuard()),
             patch.object(main, "recent", OrderedDict()), patch.object(main, "captcha_notices", OrderedDict()),
+            patch.object(main, "connections", OrderedDict()), patch.object(main, "premium_notices", OrderedDict()),
             patch.object(main, "traffic_guard", AbuseGuard(clock=count(0, 20).__next__)),
             patch.object(consent, "sessions", consent.Sessions()), patch.object(main, "report_cache", {}),
             patch.object(admin, "state", {}), patch.object(support_tickets, "_drafts", {}),
