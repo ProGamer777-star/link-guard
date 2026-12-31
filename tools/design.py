@@ -1,8 +1,8 @@
-"""Render Link Guard's localized media without a browser, network or AI imagery.
+"""Render AntiScam's localized media without a browser, network or AI imagery.
 
 Usage: python tools/design.py [--output assets] [--skip-stickers]
 Requires Pillow, Inter (regular + bold; see font_paths), and ffmpeg with libvpx-vp9
-for transparent video stickers. Set LINK_GUARD_FONT_DIR for a custom font location.
+for transparent video stickers. Set ANTISCAM_FONT_DIR for a custom font location.
 """
 
 import argparse
@@ -15,70 +15,104 @@ from pathlib import Path
 from PIL import Image, ImageDraw, ImageFont
 
 OUT = Path(__file__).resolve().parent.parent / "assets"
-PAPER = "#F5F4ED"
-INK = "#182724"
-MUTED = "#45534E"
-RULE = "#CDD2C8"
-WHITE = "#FFFEF5"
-GREEN = "#1F6C52"
-AMBER = "#8D570C"
-RED = "#983C32"
-GOLD = "#E8C882"
+PAPER = "#F4F4ED"
+INK = "#172620"
+MUTED = "#46544D"
+RULE = "#C6CDC4"
+WHITE = "#F9FAF3"
+MINT = "#BDEB9E"
+GREEN = "#1E674D"
+AMBER = "#86500B"
+RED = "#9A3831"
+GOLD = "#E9CB92"
+BRAND = "AntiScam"
 
 # All captions and callback behavior are independent of these media assets.
 # Descriptions are conservative: "safe" is not a guarantee of absolute safety.
 COPY = {
     "ru": {
-        "menu": ("Проверяйте.\nНе рискуйте.", "Ссылки, файлы и QR-коды. Защита от мошенничества.", "Ссылки  /  Файлы  /  QR"),
+        "menu": ("Проверяйте.\nНе рискуйте.", "Ссылки, файлы, QR-коды и подозрительные сообщения.", "Ссылки  /  Файлы  /  QR  /  Текст"),
         "link": ("Проверка\nссылок", "Узнайте о рисках до перехода на сайт.", "Домен  /  SSL  /  Редиректы"),
         "file": ("Проверка\nфайлов", "Проверьте подозрительный файл перед открытием.", "APK  /  EXE  /  Архивы"),
         "connect": ("Защита\nчатов", "Предупреждения об опасных сообщениях.", "Личные чаты  /  Группы"),
         "guide": ("Гид по\nзащите", "Распознавайте обман и защищайте аккаунт.", "Правила безопасности"),
         "history": ("История\nпроверок", "Все ваши проверки в одном месте.", "Результаты  /  Статистика"),
-        "premium": ("Link Guard\nPremium", "Безлимитные проверки и подробные отчёты.", "Защита чатов 24/7"),
+        "premium": ("AntiScam\nPremium", "Безлимитные проверки и подробные отчёты.", "Защита чатов 24/7"),
         "lang": ("Выберите\nязык", "Настройте язык интерфейса.", "RU  /  EN  /  UA  /  ES"),
         "safe": ("Явных угроз\nне найдено", "Результат не гарантирует безопасность.", "Сохраняйте осторожность"),
         "warning": ("Есть признаки\nриска", "Проверьте отправителя и содержимое.", "Не спешите открывать"),
         "danger": ("Высокий\nриск", "Не открывайте и не вводите данные.", "Не доверяйте содержимому"),
+        "safety": ("Центр\nбезопасности", "Что делать, если вы столкнулись с мошенничеством.", "Инструкции  /  Действия"),
+        "settings": ("Настройки\nбота", "Выберите язык и управляйте настройками.", "Язык  /  Приватность"),
+        "scam": ("Проверка\nсообщений", "Отправьте подозрительный текст для проверки.", "Признаки мошенничества"),
+        "privacy": ("Данные и\nприватность", "Информация о данных и управление ими.", "Ваши данные  /  История"),
+        "about": ("О проекте\nAntiScam", "Информация о проекте и его авторах.", "Команда  /  Контакты"),
+        "campaign_referral": ("Пригласите\nдрузей", "Помогите близким вовремя заметить обман.", "Поделитесь AntiScam"),
+        "campaign_news": ("Новости\nAntiScam", "Обновления, полезные функции и советы по безопасности.", "Что нового"),
+        "campaign_daily": ("Совет\nдня", "Проверяйте отправителя и детали, прежде чем действовать.", "Безопасность каждый день"),
     },
     "en": {
-        "menu": ("Check first.\nStay safer.", "Links, files and QR codes. Protection from scams.", "Links  /  Files  /  QR"),
+        "menu": ("Check first.\nStay safer.", "Check links, files, QR codes and suspicious messages.", "Links  /  Files  /  QR  /  Text"),
         "link": ("Link\ncheck", "Look for risks before visiting a website.", "Domain  /  SSL  /  Redirects"),
         "file": ("File\ncheck", "Check suspicious files before opening them.", "APK  /  EXE  /  Archives"),
         "connect": ("Chat\nprotection", "Warnings about potentially harmful messages.", "Private chats  /  Groups"),
         "guide": ("Safety\nguide", "Spot scams and protect your account.", "Safety tips"),
         "history": ("Check\nhistory", "All your checks in one place.", "Results  /  Statistics"),
-        "premium": ("Link Guard\nPremium", "Unlimited checks and detailed reports.", "Chat protection 24/7"),
+        "premium": ("AntiScam\nPremium", "Unlimited checks and detailed reports.", "Chat protection 24/7"),
         "lang": ("Choose a\nlanguage", "Set the language of your interface.", "RU  /  EN  /  UA  /  ES"),
         "safe": ("No obvious\nthreats found", "A clean result cannot guarantee safety.", "Stay alert"),
         "warning": ("Signs of\nrisk", "Verify the sender and the content.", "Pause before opening"),
         "danger": ("High\nrisk", "Do not open or enter any personal data.", "Do not trust the content"),
+        "safety": ("Safety\ncenter", "What to do if you encounter a scam.", "Instructions  /  Next steps"),
+        "settings": ("Bot\nsettings", "Set the language and manage your preferences.", "Language  /  Privacy"),
+        "scam": ("Message\ncheck", "Send suspicious text for a review.", "Scam indicators"),
+        "privacy": ("Data and\nprivacy", "Learn about your data and manage it.", "Your data  /  History"),
+        "about": ("About\nAntiScam", "Learn about the project and its creators.", "Team  /  Contacts"),
+        "campaign_referral": ("Invite your\nfriends", "Help loved ones spot scams before they act.", "Share AntiScam"),
+        "campaign_news": ("AntiScam\nnews", "Updates, useful tools and safety advice.", "What's new"),
+        "campaign_daily": ("Tip of\nthe day", "Verify the sender and details before taking action.", "Everyday digital safety"),
     },
     "uk": {
-        "menu": ("Перевіряйте.\nНе ризикуйте.", "Посилання, файли та QR-коди. Захист від шахраїв.", "Посилання  /  Файли  /  QR"),
+        "menu": ("Перевіряйте.\nНе ризикуйте.", "Посилання, файли, QR-коди й підозрілі повідомлення.", "Посилання  /  Файли  /  QR  /  Текст"),
         "link": ("Перевірка\nпосилань", "Дізнайтеся про ризики до відвідування сайту.", "Домен  /  SSL  /  Редиректи"),
         "file": ("Перевірка\nфайлів", "Перевірте підозрілий файл перед відкриттям.", "APK  /  EXE  /  Архіви"),
         "connect": ("Захист\nчатів", "Попередження про небезпечні повідомлення.", "Особисті чати  /  Групи"),
         "guide": ("Гід із\nзахисту", "Розпізнавайте обман і захищайте акаунт.", "Правила безпеки"),
         "history": ("Історія\nперевірок", "Усі ваші перевірки в одному місці.", "Результати  /  Статистика"),
-        "premium": ("Link Guard\nPremium", "Необмежені перевірки та детальні звіти.", "Захист чатів 24/7"),
+        "premium": ("AntiScam\nPremium", "Необмежені перевірки та детальні звіти.", "Захист чатів 24/7"),
         "lang": ("Оберіть\nмову", "Налаштуйте мову інтерфейсу.", "RU  /  EN  /  UA  /  ES"),
         "safe": ("Явних загроз\nне виявлено", "Результат не гарантує безпеку.", "Залишайтеся уважними"),
         "warning": ("Є ознаки\nризику", "Перевірте відправника і вміст.", "Не поспішайте відкривати"),
         "danger": ("Високий\nризик", "Не відкривайте і не вводьте дані.", "Не довіряйте вмісту"),
+        "safety": ("Центр\nбезпеки", "Що робити, якщо ви зіткнулися із шахрайством.", "Інструкції  /  Дії"),
+        "settings": ("Налаштування\nбота", "Оберіть мову та керуйте налаштуваннями.", "Мова  /  Приватність"),
+        "scam": ("Перевірка\nповідомлень", "Надішліть підозрілий текст на перевірку.", "Ознаки шахрайства"),
+        "privacy": ("Дані та\nприватність", "Інформація про дані та керування ними.", "Ваші дані  /  Історія"),
+        "about": ("Про проєкт\nAntiScam", "Інформація про проєкт і його авторів.", "Команда  /  Контакти"),
+        "campaign_referral": ("Запросіть\nдрузів", "Допоможіть близьким вчасно помітити обман.", "Поділіться AntiScam"),
+        "campaign_news": ("Новини\nAntiScam", "Оновлення, корисні функції та поради з безпеки.", "Що нового"),
+        "campaign_daily": ("Порада\nдня", "Перевіряйте відправника й деталі, перш ніж діяти.", "Безпека щодня"),
     },
     "es": {
-        "menu": ("Revisa antes.\nEvita riesgos.", "Enlaces, archivos y códigos QR. Protección frente a estafas.", "Enlaces  /  Archivos  /  QR"),
+        "menu": ("Revisa antes.\nEvita riesgos.", "Revisa enlaces, archivos, QR y mensajes sospechosos.", "Enlaces  /  Archivos  /  QR  /  Texto"),
         "link": ("Revisión de\nenlaces", "Busca riesgos antes de visitar una web.", "Dominio  /  SSL  /  Redirecciones"),
         "file": ("Revisión de\narchivos", "Revisa los archivos sospechosos antes de abrirlos.", "APK  /  EXE  /  Archivos"),
         "connect": ("Protección\nde chats", "Avisos sobre mensajes potencialmente dañinos.", "Chats privados  /  Grupos"),
         "guide": ("Guía de\nseguridad", "Detecta estafas y protege tu cuenta.", "Consejos de seguridad"),
         "history": ("Historial de\nrevisiones", "Todas tus revisiones en un mismo lugar.", "Resultados  /  Estadísticas"),
-        "premium": ("Link Guard\nPremium", "Revisiones sin límite e informes detallados.", "Protección de chats 24/7"),
+        "premium": ("AntiScam\nPremium", "Revisiones sin límite e informes detallados.", "Protección de chats 24/7"),
         "lang": ("Elige un\nidioma", "Configura el idioma de la interfaz.", "RU  /  EN  /  UA  /  ES"),
         "safe": ("Sin amenazas\nevidentes", "Un resultado limpio no garantiza la seguridad.", "Mantén la atención"),
         "warning": ("Señales de\nriesgo", "Verifica el remitente y el contenido.", "No lo abras todavía"),
         "danger": ("Riesgo\nalto", "No lo abras ni introduzcas tus datos.", "No confíes en el contenido"),
+        "safety": ("Centro de\nseguridad", "Qué hacer si te encuentras con una estafa.", "Instrucciones  /  Pasos"),
+        "settings": ("Ajustes\ndel bot", "Elige el idioma y gestiona las preferencias.", "Idioma  /  Privacidad"),
+        "scam": ("Revisión de\nmensajes", "Envía un texto sospechoso para revisarlo.", "Indicios de estafa"),
+        "privacy": ("Datos y\nprivacidad", "Consulta y gestiona la información de tus datos.", "Tus datos  /  Historial"),
+        "about": ("Acerca de\nAntiScam", "Conoce el proyecto y a sus creadores.", "Equipo  /  Contactos"),
+        "campaign_referral": ("Invita a tus\namigos", "Ayuda a tus seres queridos a detectar estafas.", "Comparte AntiScam"),
+        "campaign_news": ("Noticias de\nAntiScam", "Novedades, funciones útiles y consejos de seguridad.", "Qué hay de nuevo"),
+        "campaign_daily": ("Consejo\ndel día", "Verifica el remitente y los detalles antes de actuar.", "Seguridad digital cada día"),
     },
 }
 
@@ -88,15 +122,20 @@ STICKERS = {"hello": "menu", "scan": "link", "safe": "safe", "warning": "warning
 
 # Background, illustration color and title/metadata color.
 THEMES = {
-    "safe": ("#E7F1E7", GREEN, GREEN),
-    "warning": ("#FFF0D6", AMBER, AMBER),
-    "danger": ("#FBE6E0", RED, RED),
-    "premium": (INK, "#B29661", GOLD),
+    "menu": (INK, MINT, WHITE),
+    "safe": ("#E5F0E5", GREEN, GREEN),
+    "warning": ("#FFF0D5", AMBER, AMBER),
+    "danger": ("#FCE7E1", RED, RED),
+    "premium": (INK, GOLD, GOLD),
+    "safety": ("#E7EDF0", "#294D62", INK),
+    "campaign_referral": (INK, MINT, WHITE),
+    "campaign_news": (PAPER, "#285448", INK),
+    "campaign_daily": ("#E7EDF0", "#294D62", INK),
 }
 
 
 def font_paths():
-    custom = os.getenv("LINK_GUARD_FONT_DIR")
+    custom = os.getenv("ANTISCAM_FONT_DIR") or os.getenv("LINK_GUARD_FONT_DIR")
     candidates = ([Path(custom)] if custom else [
         Path("/usr/share/fonts/truetype/artifacts/inter"),
         Path("/usr/share/fonts/opentype/inter"),
@@ -111,7 +150,7 @@ def font_paths():
         for regular, bold in names:
             if (folder / regular).is_file() and (folder / bold).is_file():
                 return folder / regular, folder / bold
-    raise RuntimeError("Install Inter regular/bold or set LINK_GUARD_FONT_DIR")
+    raise RuntimeError("Install Inter regular/bold or set ANTISCAM_FONT_DIR")
 
 
 @lru_cache(maxsize=256)
@@ -215,8 +254,13 @@ def chain(g, color, thickness=12, center=(128,128), length=1):
 def glyph(name, color=WHITE, size=384):
     g = Glyph(size)
     if name == "menu":
-        shield(g,color)
-        chain(g,color,thickness=13,length=.74)
+        # Original AntiScam mark: a shield with a bold A cut into its center.
+        g.poly([(128,18),(218,54),(218,137),(190,181),(128,232),
+                (66,181),(38,137),(38,54)],color)
+        clear = (0,0,0,0)
+        g.poly([(75,169),(118,71),(140,71),(101,169)],clear)
+        g.poly([(118,71),(140,71),(184,169),(158,169)],clear)
+        g.poly([(100,134),(155,134),(163,153),(92,153)],clear)
     elif name == "link":
         chain(g,color,thickness=13,length=1.08)
         for x,y,sx,sy in [(28,28,1,1),(228,28,-1,1),(28,228,1,-1),(228,228,-1,-1)]:
@@ -267,65 +311,139 @@ def glyph(name, color=WHITE, size=384):
         g.line([(87,28),(169,28),(228,87),(228,169),(169,228),(87,228),(28,169),(28,87),(87,28)],color,13)
         g.line([(91,91),(165,165)],color,14)
         g.line([(165,91),(91,165)],color,14)
+    elif name == "safety":
+        # A first-response checklist, deliberately distinct from the safe verdict.
+        g.line([(91,50),(49,50),(49,230),(207,230),(207,50),(165,50)],color,10)
+        g.rounded((91,28,165,68),9,color,10)
+        for y in (105,148,191):
+            g.line([(75,y),(86,y+10),(104,y-10)],color,9)
+            g.line([(127,y),(180,y)],color,8)
+    elif name == "settings":
+        for y,x in [(63,99),(128,165),(193,116)]:
+            g.line([(34,y),(x-22,y)],color,10)
+            g.line([(x+22,y),(222,y)],color,10)
+            g.circle(x,y,21,color,10)
+    elif name == "scam":
+        g.line([(39,45),(219,45),(219,164),(181,164),(181,216),
+                (130,164),(39,164),(39,45)],color,10)
+        g.line([(128,74),(128,114)],color,13)
+        g.circle(128,138,7,color)
+        g.line([(65,84),(87,84)],color,7)
+        g.line([(65,106),(83,106)],color,7)
+    elif name == "privacy":
+        g.arc((81,34,175,143),180,360,color,12)
+        g.line([(81,89),(81,112)],color,12)
+        g.line([(175,89),(175,112)],color,12)
+        g.rounded((55,108,201,218),19,color,12)
+        g.circle(128,148,13,color)
+        g.line([(128,149),(128,180)],color,11)
+    elif name == "about":
+        g.circle(128,128,95,color,11)
+        g.circle(128,82,9,color)
+        g.line([(128,116),(128,174)],color,13)
+        g.line([(110,174),(148,174)],color,9)
+    elif name == "campaign_referral":
+        g.circle(90,80,30,color,10)
+        g.arc((37,132,143,215),180,360,color,10)
+        g.line([(37,174),(37,205),(143,205),(143,174)],color,10)
+        g.circle(183,105,24,color,9)
+        g.arc((153,149,229,205),180,355,color,9)
+        g.line([(170,43),(220,43)],color,9)
+        g.line([(195,18),(195,68)],color,9)
+    elif name == "campaign_news":
+        g.line([(55,34),(207,34),(207,191),(182,219),(45,219),(25,200),(25,91),(55,91)],color,10)
+        g.line([(55,34),(55,190),(45,219)],color,10)
+        g.rounded((81,60,182,106),5,color,8)
+        for y in (135,160,185):
+            g.line([(85,y),(178,y)],color,8)
+    elif name == "campaign_daily":
+        g.rounded((32,54,224,225),18,color,11)
+        g.line([(32,108),(224,108)],color,10)
+        for x in (80,176):
+            g.line([(x,30),(x,75)],color,11)
+        g.line([(79,165),(113,197),(178,136)],color,13)
     else:
         raise ValueError(name)
     return g.finish()
 
 
+def blend(a,b,amount):
+    """Mix colors for the restrained technical plate; no random gradients."""
+    return tuple(round(int(a[i:i+2],16)*(1-amount)+int(b[i:i+2],16)*amount) for i in (1,3,5))
+
+
 def stamp(im, box, name, color):
     d = ImageDraw.Draw(im)
     x,y,x1,y1 = box
-    # A chamfered instrument plate, intentionally flat rather than a glow card.
-    d.polygon([(x,y),(x1-36,y),(x1,y+36),(x1,y1),(x+36,y1),(x,y1-36)],fill=color)
-    # Four small inlaid alignment marks, also clear against bright chat themes.
-    for px,py,dx,dy in [(x+22,y+22,1,1),(x1-22,y+58,-1,1),
-                         (x+22,y1-58,1,-1),(x1-22,y1-22,-1,-1)]:
-        d.line([(px,py+dy*13),(px,py),(px+dx*13,py)],fill=WHITE,width=2)
-    sz = 322
-    icon = glyph(name,WHITE if name != "premium" else INK,sz)
-    im.paste(icon,(x+(x1-x-sz)//2,y+(y1-y-sz)//2),icon)
+    dark_glyph = name in {"menu", "premium", "campaign_referral"}
+    foreground = INK if dark_glyph else WHITE
+    line = blend(color, foreground, .24)
+    shadow = blend(color, INK, .28)
+    # Flat, offset double plate and precise clipped corners form a distinctive
+    # inspection window. Decoration is subtle, leaving the glyph high contrast.
+    points = [(x,y+28),(x+28,y),(x1,y),(x1,y1-28),(x1-28,y1),(x,y1)]
+    d.polygon([(px+7,py+7) for px,py in points],fill=shadow)
+    d.polygon(points,fill=color)
+    d.line(points+[points[0]],fill=line,width=2)
+    inner = (x+24,y+24,x1-24,y1-24)
+    d.line([(inner[0],inner[1]+24),(inner[0],inner[3]),(inner[2]-22,inner[3])],fill=line,width=2)
+    d.line([(inner[0]+22,inner[1]),(inner[2],inner[1]),(inner[2],inner[3]-24)],fill=line,width=2)
+    cx,cy = (x+x1)//2, (y+y1)//2
+    for r in (148,170):
+        d.ellipse((cx-r,cy-r,cx+r,cy+r),outline=line,width=2)
+    # Four small notches distinguish the emblem from a generic app icon.
+    for px,py,dx,dy in [(x+22,y+54,1,1),(x1-22,y+22,-1,1),
+                         (x+22,y1-22,1,-1),(x1-22,y1-54,-1,-1)]:
+        d.line([(px,py+dy*13),(px,py),(px+dx*13,py)],fill=foreground,width=3)
+    icon = glyph(name,foreground,300 if name=="menu" else 280)
+    im.paste(icon,(cx-icon.width//2,cy-icon.height//2),icon)
 
 
 def banner(lang, name):
     bg, accent, title_color = THEMES.get(name, (PAPER, INK, INK))
-    d_color = "#D3D7C8" if name == "premium" else MUTED
-    rule = "#4E625A" if name == "premium" else RULE
-    brand_color = WHITE if name == "premium" else INK
+    dark = name in {"menu", "premium", "campaign_referral"}
+    d_color = "#D7E2D6" if dark else MUTED
+    rule = "#496053" if dark else RULE
+    brand_color = WHITE if dark else INK
     im = Image.new("RGB",(1280,720),bg)
     d = ImageDraw.Draw(im)
     title, sub, footer = COPY[lang][name]
     left, right = 64, 1216
-    # Signature is a shield containing two linked loops. Keep logo consistent in avatar.
-    d.rounded_rectangle((64,45,116,97),radius=10,fill=brand_color)
-    icon = glyph("menu", INK if name == "premium" else WHITE,40)
-    im.paste(icon,(70,51),icon)
-    d.text((133,71),"Link Guard",font=font(38,True),fill=brand_color,anchor="lm")
-    tag = SECTION[lang]
-    d.text((right,72),tag,font=font(25,True),fill=d_color,anchor="rm")
+    # The filled A-shield and wordmark are a unified brand signature.
+    d.rounded_rectangle((64,38,124,98),radius=15,fill=MINT if dark else INK)
+    icon = glyph("menu", INK if dark else MINT,47)
+    im.paste(icon,(71,44),icon)
+    d.text((141,68),BRAND,font=font(43,True),fill=brand_color,anchor="lm")
+    # A small restrained signal line is repeated across all screens.
+    d.rounded_rectangle((right-10,63,right,73),radius=2,fill=accent if dark else title_color)
+    d.text((right-22,68),SECTION[lang],font=font(25,True),fill=d_color,anchor="rm")
     d.line([(left,122),(right,122)],fill=rule,width=2)
-    # Title and summary get the largest uninterrupted field on the card.
+    # Oversized type with a single quiet accent on the hero screen.
     ts = title.splitlines()
-    tf = fit(d,ts,748,82,min_size=66)
+    tf = fit(d,ts,740,86,min_size=66)
     for i,line in enumerate(ts):
-        d.text((left,174+i*100),line,font=tf,fill=title_color,anchor="lt")
+        tc = MINT if name in {"menu", "campaign_referral"} and i==1 else title_color
+        d.text((left,164+i*103),line,font=tf,fill=tc,anchor="lt")
     sub_font = font(39)
-    sub_lines = wrap(d,sub,sub_font,735)
+    sub_lines = wrap(d,sub,sub_font,732)
     for i,line in enumerate(sub_lines):
-        d.text((left,416+i*51),line,font=sub_font,fill=d_color,anchor="lt")
-    stamp(im,(850,153,right,579),name,accent)
+        d.text((left,407+i*51),line,font=sub_font,fill=d_color,anchor="lt")
+    stamp(im,(832,154,1209,578),name,accent)
     d.line([(left,618),(right,618)],fill=rule,width=2)
-    # The footer is a single useful context line rather than a row of tiny pills.
+    # One information line (no tiny faux-buttons or decorative microcopy).
     f = fit(d,[footer],1040,32,min_size=28)
-    d.text((left,662),footer,font=f,fill=title_color,anchor="lm")
-    d.line([(1169,662),(1216,662)],fill=title_color,width=3)
+    d.rounded_rectangle((left,645,left+6,677),radius=2,fill=accent if dark else title_color)
+    d.text((left+22,661),footer,font=f,fill=title_color,anchor="lm")
     return im
 
 
 def avatar():
+    # The bold, negative-space A reads clearly inside Telegram's 40px crop.
     im = Image.new("RGB",(1024,1024),INK)
-    # Avatar must survive a circular crop and remain clear at 40px.
-    icon = glyph("menu",WHITE,810)
-    im.paste(icon,(107,107),icon)
+    d = ImageDraw.Draw(im)
+    d.ellipse((86,86,938,938),outline="#2E4538",width=5)
+    icon = glyph("menu",MINT,828)
+    im.paste(icon,(98,98),icon)
     return im
 
 
@@ -342,7 +460,7 @@ def sticker_frame(name, i, frames):
     x,y = (512-sz)//2,(512-sz)//2+offset
     d.rounded_rectangle((x-10,y-10,x+sz+10,y+sz+10),radius=90,fill=WHITE,outline=INK,width=4)
     d.rounded_rectangle((x,y,x+sz,y+sz),radius=80,fill=accent)
-    icon = glyph(target,WHITE,round(335*scale))
+    icon = glyph(target,INK if target=="menu" else WHITE,round(335*scale))
     im.alpha_composite(icon,dest=((512-icon.width)//2,(512-icon.height)//2+offset))
     return im
 

@@ -1,4 +1,4 @@
-"""Панель владельца бота (ADMIN_ID): статистика, платежи, возвраты, рассылка, выдача Premium."""
+"""Панель владельца и делегированных администраторов."""
 import asyncio
 import logging
 import re
@@ -15,16 +15,32 @@ from aiogram.types import (
     KeyboardButtonRequestUsers, Message, ReplyKeyboardMarkup, ReplyKeyboardRemove,
 )
 
+import admin_roles
 import billing
 import payment_store
 import storage
 
 logger = logging.getLogger(__name__)
 router = Router()
-router.callback_query.filter(F.from_user.func(lambda user: billing.is_admin(user.id)),
-                             F.message.func(lambda message: isinstance(message, Message)),
-                             F.message.chat.type == ChatType.PRIVATE)
-state: dict = {}  # что ждём от администратора: {"step": ..., "message_id": ...}
+def _private_actor(call: CallbackQuery) -> int | None:
+    message = call.message
+    user = call.from_user
+    if (user and message and message.chat.type == ChatType.PRIVATE
+            and message.chat.id == user.id):
+        return user.id
+    return None
+
+
+async def _admin_callback(call: CallbackQuery) -> bool:
+    actor = _private_actor(call)
+    if actor is None:
+        return False
+    current = await admin_roles.role(actor)
+    return current == "owner" or (current == "admin" and call.data in {"admin", "admin:stats", "admin:grant"})
+
+
+router.callback_query.filter(F.message.func(lambda message: isinstance(message, Message)), _admin_callback)
+state: dict[int, dict] = {}  # One isolated pending workflow per immutable Telegram user ID.
 tasks: set = set()
 refunding: set[int] = set()
 
@@ -37,19 +53,35 @@ def kb(*rows) -> InlineKeyboardMarkup:
 BACK = [("⬅️ Админ-панель", "admin")]
 HOME = kb([("📊 Статистика", "admin:stats"), ("💳 Платежи", "admin:payments")],
           [("📣 Рассылка", "admin:broadcast"), ("🎁 Выдать Premium", "admin:grant")],
+          [("👥 Доступ администраторов", "admin:roles")],
+          [("📋 Шаблоны рассылок", "campaigns:home"), ("📨 Обращения", "support:owner")],
+          [("⭐ Отзывы", "reviews:owner")],
           [("🏠 Меню", "menu_new")])
+DELEGATE_HOME = kb([("📊 Статистика", "admin:stats"), ("🎁 Выдать Premium", "admin:grant")],
+                   [("🏠 Меню", "menu_new")])
+
+async def _allow(call: CallbackQuery, *, owner: bool = False) -> int | None:
+    actor = _private_actor(call)
+    if actor is None or not (admin_roles.is_owner(actor) if owner else await admin_roles.is_admin(actor)):
+        await call.answer("Недостаточно прав.", show_alert=True)
+        return None
+    return actor
 
 
 async def reset_state(message: Message) -> None:
-    """Cancel any pending admin action; remove the private user selection keyboard."""
-    had_picker = "grant_share" in state
-    state.clear()
-    if had_picker:
+    """Cancel only this private chat's pending action and selection keyboard."""
+    if message.chat.type != ChatType.PRIVATE:
+        return
+    flow = state.pop(message.chat.id, {})
+    if "grant_share" in flow:
         await message.answer("Выбор пользователя закрыт.", reply_markup=ReplyKeyboardRemove())
 
 
 @router.callback_query(F.data == "admin")
 async def home(call: CallbackQuery) -> None:
+    actor = await _allow(call)
+    if actor is None:
+        return
     await call.answer()
     await reset_state(call.message)
     if billing.enabled():
@@ -58,22 +90,34 @@ async def home(call: CallbackQuery) -> None:
         price = price or "нет доступных тарифов"
     else:
         price = "выключена (PREMIUM_PRICE_STARS не задана)"
-    await call.message.answer(f"🛠 <b>Админ-панель</b>\nРазовые тарифы: {price}", reply_markup=HOME)
+    if not await admin_roles.is_admin(actor):
+        return
+    owner = admin_roles.is_owner(actor)
+    label = "Владелец" if owner else "Администратор"
+    await call.message.answer(f"🛠 <b>Админ-панель</b> · {label}\nРазовые тарифы: {price}",
+                              reply_markup=HOME if owner else DELEGATE_HOME)
 
 
 @router.callback_query(F.data == "admin:stats")
 async def stats(call: CallbackQuery) -> None:
+    actor = await _allow(call)
+    if actor is None:
+        return
     await call.answer()
     s = await storage.stats()
-    await call.message.answer(
-        f"📊 <b>Статистика</b>\n\n👥 Пользователей: <b>{s['users']}</b>\n⭐ С Premium: <b>{s['premium']}</b>\n"
-        f"🔎 Проверок сегодня: <b>{s['today']}</b> от {s['active']} чел.\n"
-        f"💰 Звёзд за 30 дней: <b>{s['stars_month']}</b>\n💰 Всего: <b>{s['stars']}</b>",
-        reply_markup=kb(BACK))
+    if not await admin_roles.is_admin(actor):
+        return
+    text = (f"📊 <b>Статистика</b>\n\n👥 Пользователей: <b>{s['users']}</b>\n⭐ С Premium: <b>{s['premium']}</b>\n"
+            f"🔎 Проверок сегодня: <b>{s['today']}</b> от {s['active']} чел.")
+    if admin_roles.is_owner(actor):
+        text += f"\n💰 Звёзд за 30 дней: <b>{s['stars_month']}</b>\n💰 Всего: <b>{s['stars']}</b>"
+    await call.message.answer(text, reply_markup=kb(BACK))
 
 
 @router.callback_query(F.data == "admin:payments")
 async def payments(call: CallbackQuery) -> None:
+    if await _allow(call, owner=True) is None:
+        return
     await call.answer()
     rows, lines = [], ["💳 <b>Последние платежи</b>", ""]
     for rowid, user_id, stars, created, refunded in await storage.recent_payments():
@@ -88,6 +132,8 @@ async def payments(call: CallbackQuery) -> None:
 
 @router.callback_query(F.data.regexp(r"^admin:refund:[1-9][0-9]{0,18}$"))
 async def refund_ask(call: CallbackQuery) -> None:
+    if await _allow(call, owner=True) is None:
+        return
     await call.answer()
     rowid = int(call.data.rsplit(":", 1)[1])
     if rowid >= 2**63:
@@ -102,6 +148,8 @@ async def refund_ask(call: CallbackQuery) -> None:
 
 @router.callback_query(F.data.regexp(r"^admin:refundok:[1-9][0-9]{0,18}$"))
 async def refund(call: CallbackQuery, bot: Bot) -> None:
+    if await _allow(call, owner=True) is None:
+        return
     await call.answer()
     rowid = int(call.data.rsplit(":", 1)[1])
     if rowid >= 2**63 or rowid in refunding:
@@ -182,116 +230,314 @@ def _share_keyboard(request_id: int) -> ReplyKeyboardMarkup:
     )
 
 
-async def _ask_user_share(message: Message, target: str, amount: int, unit: str, reason: str) -> None:
-    # Only a Telegram users_shared service message with this fresh request ID can complete the grant.
+async def _ask_user_share(message: Message, flow: dict, target: str, amount: int | None,
+                          unit: str | None, reason: str) -> None:
     request_id = secrets.randbelow(2**31 - 1) + 1
-    state["grant_share"] = dict(request_id=request_id, target=target, amount=amount, unit=unit,
-                                expires=time.monotonic() + 600)
+    flow["grant_share"] = dict(request_id=request_id, target=target, amount=amount, unit=unit,
+                               expires=time.monotonic() + 600)
     await message.answer(
         f"{reason} Выберите именно {escape(target)} через кнопку ниже. "
-        "Если его нет в списке, попросите его открыть бота и нажать /start "
-        "или отправьте точный числовой ID и срок.", reply_markup=_share_keyboard(request_id))
+        "Если аккаунта нет в списке, попросите его открыть бота и нажать /start "
+        "или укажите точный числовой ID.", reply_markup=_share_keyboard(request_id))
+
+
+async def _resolve_username(bot: Bot, target: str) -> int | None:
+    user_id = await storage.user_id_by_username(target)
+    if user_id is not None:
+        try:
+            chat = await bot.get_chat(user_id)
+        except TelegramAPIError:
+            return None
+        if (chat is not None and chat.id == user_id and chat.type == ChatType.PRIVATE
+                and storage.normalize_username(chat.username) == storage.normalize_username(target)):
+            return user_id
+    return None
+
+
+ROLE_BACK = [("⬅️ Управление доступом", "admin:roles")]
+ROLE_HELP = ("Пришлите <code>@username</code> или числовой ID пользователя. "
+             "Доступ привязывается к ID, а не изменяемому имени.")
+ROLE_ACTIONS = {"role_grant": "Выдать доступ администратора",
+                "role_revoke": "Отозвать доступ администратора",
+                "role_status": "Проверить роль"}
+ROLE_LABELS = {"owner": "Владелец", "admin": "Администратор", None: "Обычный пользователь"}
+
+
+def _parse_role_target(text: str) -> str:
+    target = text.strip()
+    if target.startswith("@"):
+        if storage.normalize_username(target) is not None:
+            return target
+    elif re.fullmatch(r"[0-9]{1,16}", target) and 0 < int(target) < 2**52:
+        return target
+    raise ValueError("Invalid role target")
+
+
+@router.callback_query(F.data == "admin:roles")
+@router.callback_query(F.data.regexp(r"^admin:roles:page:[1-9][0-9]{0,5}$"))
+async def roles(call: CallbackQuery) -> None:
+    actor = await _allow(call, owner=True)
+    if actor is None:
+        return
+    await call.answer()
+    await reset_state(call.message)
+    entries = await admin_roles.list_roles(actor)
+    # No finance or personal message data; username is explicitly only a snapshot.
+    page_size = 12
+    page_count = max(1, (len(entries) + page_size - 1) // page_size)
+    page = min(page_count, int(call.data.rsplit(":", 1)[1])) if ":page:" in call.data else 1
+    lines = ["👥 <b>Доступ администраторов</b>", "",
+             f"👑 Владелец: <code>{actor}</code> (неотзывная роль)",
+             f"Делегированные администраторы: <b>{len(entries)}</b>"]
+    for user_id, username, _ in entries[(page - 1) * page_size:page * page_size]:
+        label = f" · @{escape(username)} (при выдаче)" if username else ""
+        lines.append(f"• <code>{user_id}</code>{label}")
+    if not entries:
+        lines.append("Назначенных администраторов пока нет.")
+    lines.extend(["", "Делегированные права: общая статистика и выдача Premium. "
+                         "Финансы, рассылка и управление ролями только у владельца."])
+    rows = [[("➕ Выдать доступ", "admin:roles:grant"), ("➖ Отозвать", "admin:roles:revoke")],
+            [("🔎 Проверить роль", "admin:roles:status")]]
+    if page_count > 1:
+        nav = []
+        if page > 1:
+            nav.append(("◀️", f"admin:roles:page:{page - 1}"))
+        if page < page_count:
+            nav.append(("▶️", f"admin:roles:page:{page + 1}"))
+        rows.append(nav)
+        lines.append(f"Страница {page}/{page_count}")
+    await call.message.answer("\n".join(lines), reply_markup=kb(*rows, BACK))
+
+
+@router.callback_query(F.data.in_({"admin:roles:grant", "admin:roles:revoke", "admin:roles:status"}))
+async def ask_role_input(call: CallbackQuery) -> None:
+    actor = await _allow(call, owner=True)
+    if actor is None:
+        return
+    await call.answer()
+    await reset_state(call.message)
+    step = "role_" + call.data.rsplit(":", 1)[1]
+    state[actor] = {"step": step, "generation": f"owner:{actor}"}
+    await call.message.answer(f"<b>{ROLE_ACTIONS[step]}</b>\n{ROLE_HELP}", reply_markup=kb(ROLE_BACK))
+
+
+async def _finish_role_target(message: Message, actor: int, flow: dict, step: str,
+                              target: str, user_id: int, source: str) -> bool:
+    if state.get(actor) is not flow or not admin_roles.is_owner(actor):
+        return True
+    current = await admin_roles.role(user_id)
+    if state.get(actor) is not flow:
+        return True
+    label = f"{escape(target)} (при проверке) · " if target.startswith("@") else ""
+    identity = f"{label}<code>{user_id}</code>"
+    if step == "role_status":
+        text = f"👤 {identity}\nРоль: <b>{ROLE_LABELS[current]}</b>"
+    elif current == "owner":
+        text = "👑 Роль владельца задаётся ADMIN_ID и не может быть изменена в боте."
+    elif step == "role_grant" and current == "admin":
+        text = f"У {identity} уже есть доступ администратора."
+    elif step == "role_revoke" and current is None:
+        text = f"У {identity} нет делегированного доступа."
+    else:
+        token = secrets.token_urlsafe(16)
+        flow["role_confirm"] = dict(token=token, target=target, user_id=user_id, action=step,
+                                     source=source, expires=time.monotonic() + 600)
+        flow["step"] = "role_confirm"
+        if flow.pop("grant_share", None) is not None:
+            await message.answer("Получатель выбран.", reply_markup=ReplyKeyboardRemove())
+        details = ("Получатель сможет выдавать Premium и смотреть общую статистику. "
+                   "Управление ролями, финансами и рассылкой ему недоступно."
+                   if step == "role_grant" else "Доступ к админ-панели будет отозван сразу; "
+                   "ранее выданный Premium не изменится.")
+        await message.answer(f"<b>{ROLE_ACTIONS[step]}?</b>\n{identity}\n\n{details}",
+                             reply_markup=kb([("✅ Подтвердить", f"admin:roles:confirm:{token}")], ROLE_BACK))
+        return True
+    had_picker = flow.pop("grant_share", None) is not None
+    state.pop(actor, None)
+    if had_picker:
+        await message.answer(text, reply_markup=ReplyKeyboardRemove())
+        await message.answer("Управление доступом", reply_markup=kb(ROLE_BACK))
+    else:
+        await message.answer(text, reply_markup=kb(ROLE_BACK))
+    return True
+
+
+@router.callback_query(F.data.regexp(r"^admin:roles:confirm:[A-Za-z0-9_-]{22}$"))
+async def confirm_role(call: CallbackQuery) -> None:
+    actor = await _allow(call, owner=True)
+    if actor is None:
+        return
+    flow = state.get(actor, {})
+    pending = flow.get("role_confirm")
+    token = call.data.rsplit(":", 1)[1]
+    if (flow.get("step") != "role_confirm" or not pending or pending["expires"] < time.monotonic()
+            or not secrets.compare_digest(pending["token"], token)):
+        await call.answer("Подтверждение устарело.", show_alert=True)
+        return
+    # Consume the token before any await. Duplicate/stale callback delivery cannot apply it twice.
+    flow.pop("role_confirm")
+    flow["step"] = "busy"
+    await call.answer()
+    try:
+        if pending["source"] == "live":
+            latest = await _resolve_username(call.bot, pending["target"])
+            if latest != pending["user_id"]:
+                await call.message.answer("Имя пользователя изменилось или не подтверждено. Повторите выбор.",
+                                          reply_markup=kb(ROLE_BACK))
+                return
+        if state.get(actor) is not flow:
+            return
+        target_id = pending["user_id"]
+        if pending["action"] == "role_grant":
+            changed = await admin_roles.grant_role(actor, target_id,
+                                                   pending["target"] if pending["target"].startswith("@") else None)
+            text = "✅ Доступ администратора выдан." if changed else "Доступ уже был выдан."
+        else:
+            changed = await admin_roles.revoke_role(actor, target_id)
+            text = "✅ Доступ администратора отозван." if changed else "Доступа уже не было."
+        if changed:
+            state.pop(target_id, None)
+        await call.message.answer(f"{text}\nID: <code>{target_id}</code>", reply_markup=kb(ROLE_BACK))
+    except (ValueError, PermissionError):
+        await call.message.answer("Не удалось изменить роль.", reply_markup=kb(ROLE_BACK))
+    finally:
+        if state.get(actor) is flow:
+            state.pop(actor, None)
 
 
 @router.callback_query(F.data.in_({"admin:broadcast", "admin:grant"}))
 async def ask_input(call: CallbackQuery) -> None:
+    step = call.data.rsplit(":", 1)[1]
+    actor = await _allow(call, owner=step == "broadcast")
+    if actor is None:
+        return
     await call.answer()
     await reset_state(call.message)
-    state["step"] = call.data.split(":")[1]
+    current = await admin_roles.access(actor)
+    if current is None:
+        return
+    state[actor] = {"step": step, "generation": current[1]}
     text = ("📣 Пришлите сообщение для рассылки (текст, фото, что угодно)."
-            if state["step"] == "broadcast" else f"🎁 {GRANT_HELP}")
+            if step == "broadcast" else f"🎁 {GRANT_HELP}")
     await call.message.answer(text, reply_markup=kb(BACK))
 
 
 async def handle_input(message: Message) -> bool:
-    """Ответ администратора на вопрос панели. False — это обычное сообщение."""
+    """Only currently authorized private actors can consume their own pending input."""
     if (message.chat.type != ChatType.PRIVATE or not message.from_user
-            or not billing.is_admin(message.from_user.id)):
+            or message.chat.id != message.from_user.id):
         return False
-    step = state.get("step")
+    actor = message.from_user.id
+    flow = state.get(actor)
     shared = getattr(message, "users_shared", None)
-    if step == "grant_busy":
-        return True
-    if step != "grant" and shared is not None:
-        return True  # Never interpret a stale selection message as a broadcast or ordinary input.
-    if step not in ("broadcast", "grant"):
-        return False
-    if step == "grant":
-        pending = state.get("grant_share")
-        user_id = None
+    if not flow:
         if shared is not None:
-            if pending is None or pending["expires"] < time.monotonic():
-                state.pop("grant_share", None)
-                await message.answer(f"Выбор устарел. {GRANT_HELP}", reply_markup=ReplyKeyboardRemove())
-                return True
-            if shared.request_id != pending["request_id"]:
-                await message.answer("Этот выбор устарел. Используйте текущую кнопку.",
-                                     reply_markup=_share_keyboard(pending["request_id"]))
-                return True
-            target, amount, unit = pending["target"], pending["amount"], pending["unit"]
-            if (len(shared.users) != 1
-                    or storage.normalize_username(shared.users[0].username) != storage.normalize_username(target)
-                    or not 0 < shared.users[0].user_id < 2**52):
-                await _ask_user_share(message, target, amount, unit,
-                                      "Выбранный аккаунт не совпадает с указанным @username.")
-                return True
-            # The current Telegram picker result proves the selected username and immutable user ID,
-            # even if getChat is unavailable because the selected user has never opened the bot.
-            user_id = shared.users[0].user_id
-        else:
-            try:
-                target, amount, unit = parse_grant(message.text or "")
-            except ValueError:
-                await message.answer(f"Не понял срок или получателя.\n{GRANT_HELP}", reply_markup=kb(BACK))
-                return True
-        state["step"] = "grant_busy"
-        complete = False
-        try:
-            if shared is None and target.startswith("@"):
-                user_id = await storage.user_id_by_username(target)
-                if user_id is not None:
-                    # Only Telegram can verify current ownership; the cached username alone is unsafe.
-                    try:
-                        chat = await message.bot.get_chat(user_id)
-                    except TelegramAPIError:
-                        chat = None
-                    if (chat is None or chat.id != user_id or chat.type != ChatType.PRIVATE
-                            or storage.normalize_username(chat.username) != storage.normalize_username(target)):
-                        user_id = None
-                if user_id is None:
-                    await _ask_user_share(message, target, amount, unit,
-                                          "Не удалось подтвердить, кому сейчас принадлежит это имя.")
-                    return True
-            elif shared is None:
-                user_id = int(target)
-            try:
-                until = await storage.grant_premium(user_id, amount, unit)
-            except ValueError:
-                await message.answer("Слишком большой или недопустимый срок Premium. Попробуйте другой.",
-                                     reply_markup=kb(BACK))
-                return True
-            complete = True
-            had_picker = state.pop("grant_share", None) is not None
-            name = f"{escape(target)} · " if target.startswith("@") else ""
-            date = datetime.fromtimestamp(until, timezone.utc).strftime("%d.%m.%Y %H:%M:%S UTC")
-            markup = ReplyKeyboardRemove() if had_picker else kb(BACK)
-            await message.answer(f"✅ Premium выдан.\n{name}<code>{user_id}</code>\nДо: <b>{date}</b>",
-                                 reply_markup=markup)
-            if had_picker:
-                await message.answer("Вернуться в панель?", reply_markup=kb(BACK))
+            await message.answer("Выбор устарел.", reply_markup=ReplyKeyboardRemove())
             return True
-        finally:
-            if state.get("step") == "grant_busy":
-                if complete:
-                    state.pop("step")
-                else:
-                    state["step"] = "grant"
-    state.pop("step")
-    state.update(message_id=message.message_id)
-    count = len(await storage.all_user_ids())
-    await message.answer(f"Отправить это сообщение {count} пользователям?",
-                         reply_markup=kb([("✅ Отправить", "admin:send")], BACK))
-    return True
+        return False
+    current = await admin_roles.access(actor)
+    if state.get(actor) is not flow:
+        return True
+    if current is None or flow.get("generation") != current[1]:
+        if state.get(actor) is flow:
+            state.pop(actor, None)
+        await message.answer("Доступ к этому действию отозван.", reply_markup=ReplyKeyboardRemove())
+        return True
+    step = flow.get("step")
+    if step == "busy" or (step == "role_confirm" and shared is not None):
+        return True
+    if step == "role_confirm":
+        await message.answer("Подтвердите изменение роли кнопкой или вернитесь к списку.", reply_markup=kb(ROLE_BACK))
+        return True
+    if step not in ("grant", "broadcast", *ROLE_ACTIONS):
+        return shared is not None
+    if step != "grant" and current[0] != "owner":
+        if state.get(actor) is flow:
+            state.pop(actor, None)
+        return True
+    if step == "broadcast":
+        if shared is not None:
+            return True
+        flow["step"] = "broadcast_confirm"
+        flow["message_id"] = message.message_id
+        count = len(await storage.all_user_ids())
+        await message.answer(f"Отправить это сообщение {count} пользователям?",
+                             reply_markup=kb([("✅ Отправить", "admin:send")], BACK))
+        return True
+
+    help_text = GRANT_HELP if step == "grant" else ROLE_HELP
+    back = BACK if step == "grant" else ROLE_BACK
+    pending = flow.get("grant_share")
+    user_id = None
+    source = "numeric"
+    if shared is not None:
+        if pending is None or pending["expires"] < time.monotonic():
+            flow.pop("grant_share", None)
+            await message.answer(f"Выбор устарел. {help_text}", reply_markup=ReplyKeyboardRemove())
+            return True
+        if shared.request_id != pending["request_id"]:
+            await message.answer("Этот выбор устарел. Используйте текущую кнопку.",
+                                 reply_markup=_share_keyboard(pending["request_id"]))
+            return True
+        target, amount, unit = pending["target"], pending["amount"], pending["unit"]
+        if (len(shared.users) != 1
+                or storage.normalize_username(shared.users[0].username) != storage.normalize_username(target)
+                or not 0 < shared.users[0].user_id < 2**52):
+            await _ask_user_share(message, flow, target, amount, unit,
+                                  "Выбранный аккаунт не совпадает с указанным @username.")
+            return True
+        # The service message proves this username/ID at selection even when the recipient never started the bot.
+        user_id, source = shared.users[0].user_id, "picker"
+    else:
+        try:
+            if step == "grant":
+                target, amount, unit = parse_grant(message.text or "")
+            else:
+                target, amount, unit = _parse_role_target(message.text or ""), None, None
+        except ValueError:
+            await message.answer(f"Не понял получателя или срок.\n{help_text}", reply_markup=kb(back))
+            return True
+    flow["step"] = "busy"
+    try:
+        if shared is None and target.startswith("@"):
+            source = "live"
+            user_id = await _resolve_username(message.bot, target)
+            if state.get(actor) is not flow:
+                return True
+            if user_id is None:
+                await _ask_user_share(message, flow, target, amount, unit,
+                                      "Не удалось подтвердить, кому сейчас принадлежит это имя.")
+                return True
+        elif shared is None:
+            user_id = int(target)
+        if state.get(actor) is not flow:
+            return True
+        if step != "grant":
+            return await _finish_role_target(message, actor, flow, step, target, user_id, source)
+        try:
+            until = await admin_roles.grant_premium(actor, user_id, amount, unit, generation=current[1])
+        except PermissionError:
+            if state.get(actor) is flow:
+                state.pop(actor, None)
+            await message.answer("Доступ отозван: Premium не выдан.", reply_markup=ReplyKeyboardRemove())
+            return True
+        except ValueError:
+            await message.answer("Слишком большой или недопустимый срок Premium. Попробуйте другой.",
+                                 reply_markup=kb(BACK))
+            return True
+        had_picker = flow.pop("grant_share", None) is not None
+        if state.get(actor) is flow:
+            state.pop(actor, None)
+        name = f"{escape(target)} · " if target.startswith("@") else ""
+        date = datetime.fromtimestamp(until, timezone.utc).strftime("%d.%m.%Y %H:%M:%S UTC")
+        await message.answer(f"✅ Premium выдан.\n{name}<code>{user_id}</code>\nДо: <b>{date}</b>",
+                             reply_markup=ReplyKeyboardRemove() if had_picker else kb(BACK))
+        if had_picker:
+            await message.answer("Вернуться в панель?", reply_markup=kb(BACK))
+        return True
+    finally:
+        if state.get(actor) is flow and flow.get("step") == "busy":
+            flow["step"] = step
 
 
 async def _broadcast(bot: Bot, chat_id: int, message_id: int) -> None:
@@ -313,10 +559,15 @@ async def _broadcast(bot: Bot, chat_id: int, message_id: int) -> None:
 
 @router.callback_query(F.data == "admin:send")
 async def send(call: CallbackQuery, bot: Bot) -> None:
-    message_id = state.pop("message_id", None)
-    await call.answer()
-    if not message_id:
+    actor = await _allow(call, owner=True)
+    if actor is None:
         return
+    flow = state.get(actor, {})
+    message_id = flow.get("message_id") if flow.get("step") == "broadcast_confirm" else None
+    await call.answer()
+    if not message_id or state.get(actor) is not flow:
+        return
+    state.pop(actor, None)
     task = asyncio.create_task(_broadcast(bot, call.message.chat.id, message_id))
     tasks.add(task)
     task.add_done_callback(tasks.discard)

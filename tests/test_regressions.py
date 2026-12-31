@@ -1,4 +1,4 @@
-"""Offline regressions for Link Guard. Run with python -m unittest discover -s tests -v."""
+"""Offline regressions for AntiScam. Run with python -m unittest discover -s tests -v."""
 
 import asyncio
 import sqlite3
@@ -15,6 +15,7 @@ from aiogram.enums import ChatType
 from aiogram.types import CallbackQuery, Chat, Message, User
 
 import admin
+import admin_roles
 import billing
 import main
 import storage
@@ -56,6 +57,7 @@ class TemporaryDatabaseTest(unittest.IsolatedAsyncioTestCase):
         admin.state.clear()
         self.addCleanup(admin.state.clear)
         await storage.init()
+        await admin_roles.init()
 
 
 class IdentityTests(TemporaryDatabaseTest):
@@ -148,10 +150,10 @@ class DurationTests(TemporaryDatabaseTest):
 
 class AdminGuardTests(TemporaryDatabaseTest):
     async def test_non_admin_input_cannot_consume_owner_grant_state(self):
-        admin.state.update(step="grant")
+        admin.state[ADMIN_ID] = {"step": "grant", "generation": f"owner:{ADMIN_ID}"}
         msg = mock_message(USER_ID, "123456789 30")
         self.assertFalse(await admin.handle_input(msg))
-        self.assertEqual(admin.state.get("step"), "grant")
+        self.assertEqual(admin.state.get(ADMIN_ID, {}).get("step"), "grant")
         msg.answer.assert_not_awaited()
         self.assertEqual(await storage.premium_until(123456789), 0)
 
@@ -172,11 +174,11 @@ class AdminGuardTests(TemporaryDatabaseTest):
                 self.assertEqual(allowed, expected)
 
     async def test_regular_start_does_not_clear_admin_pending_input(self):
-        admin.state.update(step="grant")
+        admin.state[ADMIN_ID] = {"step": "grant", "generation": f"owner:{ADMIN_ID}"}
         msg = mock_message(USER_ID, "/start")
         with patch.object(main, "send_sticker", AsyncMock()), patch.object(main, "send_screen", AsyncMock()):
             await main.cmd_start(msg, "en")
-        self.assertEqual(admin.state.get("step"), "grant")
+        self.assertEqual(admin.state.get(ADMIN_ID, {}).get("step"), "grant")
 
 
 class LocalizedScreensTests(unittest.TestCase):
@@ -215,7 +217,7 @@ class LocalizedScreensTests(unittest.TestCase):
 class AdminGrantFlowTests(TemporaryDatabaseTest):
     async def test_known_username_grants_to_verified_current_numeric_id(self):
         await storage.record_user_identity(USER_ID, "Known_User")
-        admin.state.update(step="grant")
+        admin.state[ADMIN_ID] = {"step": "grant", "generation": f"owner:{ADMIN_ID}"}
         bot = SimpleNamespace(get_chat=AsyncMock(return_value=SimpleNamespace(id=USER_ID, username="Known_User", type=ChatType.PRIVATE)))
         message = mock_message(ADMIN_ID, "@KNOWN_USER 2 часа", bot=bot)
         now = timestamp(2025, 1, 31, 10)
@@ -224,40 +226,40 @@ class AdminGrantFlowTests(TemporaryDatabaseTest):
         bot.get_chat.assert_awaited_once_with(USER_ID)
         self.assertEqual(await storage.premium_until(USER_ID), now + 7200)
         message.answer.assert_awaited_once()
-        self.assertNotEqual(admin.state.get("step"), "grant")
+        self.assertNotEqual(admin.state.get(ADMIN_ID, {}).get("step"), "grant")
 
     async def test_stale_username_is_not_granted_and_allows_retry(self):
         await storage.record_user_identity(USER_ID, "Known_User")
-        admin.state.update(step="grant")
+        admin.state[ADMIN_ID] = {"step": "grant", "generation": f"owner:{ADMIN_ID}"}
         bot = SimpleNamespace(get_chat=AsyncMock(return_value=SimpleNamespace(id=USER_ID, username="Renamed_User", type=ChatType.PRIVATE)))
         message = mock_message(ADMIN_ID, "@Known_User 3 дня", bot=bot)
         self.assertTrue(await admin.handle_input(message))
         self.assertEqual(await storage.premium_until(USER_ID), 0)
-        self.assertEqual(admin.state.get("step"), "grant")
+        self.assertEqual(admin.state.get(ADMIN_ID, {}).get("step"), "grant")
         message.answer.assert_awaited_once()
 
     async def test_unknown_username_does_not_call_telegram_and_allows_retry(self):
-        admin.state.update(step="grant")
+        admin.state[ADMIN_ID] = {"step": "grant", "generation": f"owner:{ADMIN_ID}"}
         bot = SimpleNamespace(get_chat=AsyncMock())
         msg = mock_message(ADMIN_ID, "@Missing_User 2 часа", bot=bot)
         self.assertTrue(await admin.handle_input(msg))
         bot.get_chat.assert_not_awaited()
-        self.assertEqual(admin.state.get("step"), "grant")
+        self.assertEqual(admin.state.get(ADMIN_ID, {}).get("step"), "grant")
         self.assertEqual(await storage.premium_until(USER_ID), 0)
 
     async def test_bad_duration_does_not_mutate_entitlement(self):
-        admin.state.update(step="grant")
+        admin.state[ADMIN_ID] = {"step": "grant", "generation": f"owner:{ADMIN_ID}"}
         msg = mock_message(ADMIN_ID, f"{USER_ID} 999999999 лет")
         self.assertTrue(await admin.handle_input(msg))
         self.assertEqual(await storage.premium_until(USER_ID), 0)
-        self.assertEqual(admin.state.get("step"), "grant")
+        self.assertEqual(admin.state.get(ADMIN_ID, {}).get("step"), "grant")
 
     async def test_native_user_picker_can_grant_unknown_verified_username_once(self):
-        admin.state.update(step="grant")
+        admin.state[ADMIN_ID] = {"step": "grant", "generation": f"owner:{ADMIN_ID}"}
         bot = SimpleNamespace(get_chat=AsyncMock())
         msg = mock_message(ADMIN_ID, "@Never_Started 2 часа", bot=bot)
         self.assertTrue(await admin.handle_input(msg))
-        pending = admin.state["grant_share"]
+        pending = admin.state[ADMIN_ID]["grant_share"]
         chosen = SimpleNamespace(user_id=USER_ID, username="never_started")
         share_msg = mock_message(ADMIN_ID, bot=bot, users_shared=SimpleNamespace(request_id=pending["request_id"], users=[chosen]))
         # Request and consumption are real-time; only expiry arithmetic is asserted with a tight time interval.
@@ -266,19 +268,19 @@ class AdminGrantFlowTests(TemporaryDatabaseTest):
         expiry = await storage.premium_until(USER_ID)
         self.assertLessEqual(start + 7200, expiry)
         self.assertLessEqual(expiry, time.time() + 7200)
-        self.assertNotEqual(admin.state.get("step"), "grant")
+        self.assertNotEqual(admin.state.get(ADMIN_ID, {}).get("step"), "grant")
         # A stale service message should be swallowed, not become a second grant.
         self.assertTrue(await admin.handle_input(share_msg))
         self.assertEqual(await storage.premium_until(USER_ID), expiry)
 
     async def test_native_user_picker_rejects_mismatched_target(self):
-        admin.state.update(step="grant")
+        admin.state[ADMIN_ID] = {"step": "grant", "generation": f"owner:{ADMIN_ID}"}
         bot = SimpleNamespace(get_chat=AsyncMock())
         msg = mock_message(ADMIN_ID, "@Never_Started 2 часа", bot=bot)
         self.assertTrue(await admin.handle_input(msg))
-        pending = admin.state["grant_share"]
+        pending = admin.state[ADMIN_ID]["grant_share"]
         chosen = SimpleNamespace(user_id=USER_ID, username="other_username")
         share_msg = mock_message(ADMIN_ID, bot=bot, users_shared=SimpleNamespace(request_id=pending["request_id"], users=[chosen]))
         self.assertTrue(await admin.handle_input(share_msg))
         self.assertEqual(await storage.premium_until(USER_ID), 0)
-        self.assertEqual(admin.state.get("step"), "grant")
+        self.assertEqual(admin.state.get(ADMIN_ID, {}).get("step"), "grant")

@@ -1,10 +1,14 @@
 """Настройки пользователей и история проверок (SQLite)."""
+import asyncio
 import calendar
+import logging
 import math
 import os
 import re
+import sqlite3
 import time
 from contextlib import asynccontextmanager, suppress
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -13,24 +17,54 @@ import aiosqlite
 # С Railway Volume данные переживают редеплой
 DB_PATH = Path(os.getenv("RAILWAY_VOLUME_MOUNT_PATH") or ".") / "linkguard.db"
 HISTORY_LIMIT = 100  # записей на пользователя
+REFERRAL_GOAL = 5
+REFERRAL_MONTHS = 1
+logger = logging.getLogger(__name__)
 
 
 @asynccontextmanager
 async def _db():
-    async with aiosqlite.connect(DB_PATH) as db:
-        yield db
-        await db.commit()
+    async with aiosqlite.connect(DB_PATH, timeout=5.0) as db:
+        # FULL durability also applies to the WAL configured during init().
+        await db.execute("PRAGMA synchronous=FULL")
+        try:
+            yield db
+            await db.commit()
+        except BaseException:
+            with suppress(aiosqlite.Error):
+                await db.rollback()
+            raise
+
+
+async def _ensure_wal(db) -> None:
+    # Transitioning a new file to WAL can report SQLITE_BUSY immediately despite
+    # the connection timeout when another process starts its migrations concurrently.
+    for attempt in range(6):
+        try:
+            async with db.execute("PRAGMA journal_mode=WAL") as cur:
+                mode = (await cur.fetchone())[0]
+            if mode.lower() != "wal":
+                logger.warning("SQLite WAL unavailable; using %s journal mode", mode)
+            return
+        except aiosqlite.OperationalError as error:
+            code = getattr(error, "sqlite_errorcode", 0) & 0xff
+            if attempt == 5 or code not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                raise
+            await asyncio.sleep(0.05 * 2**attempt)
 
 
 async def init() -> None:
     async with _db() as db:
+        # WAL allows independent status reads while short write transactions serialize.
+        await _ensure_wal(db)
+        await db.execute("BEGIN IMMEDIATE")
         await db.execute("CREATE TABLE IF NOT EXISTS users "
                          "(id INTEGER PRIMARY KEY, verified INTEGER NOT NULL DEFAULT 0, lang TEXT)")
-        with suppress(aiosqlite.OperationalError):  # колонка уже есть
-            await db.execute("ALTER TABLE users ADD COLUMN alert_mode TEXT")
-        for column in ("premium_until REAL", "ref_count INTEGER"):
-            with suppress(aiosqlite.OperationalError):
-                await db.execute(f"ALTER TABLE users ADD COLUMN {column}")
+        async with db.execute("PRAGMA table_info(users)") as cur:
+            columns = {row[1] for row in await cur.fetchall()}
+        for column, declaration in (("alert_mode", "TEXT"), ("premium_until", "REAL"), ("ref_count", "INTEGER")):
+            if column not in columns:
+                await db.execute(f"ALTER TABLE users ADD COLUMN {column} {declaration}")
         # Only identities reported by real private Telegram updates are stored here.
         await db.execute("CREATE TABLE IF NOT EXISTS user_identities "
                          "(user_id INTEGER PRIMARY KEY, username TEXT UNIQUE)")
@@ -42,6 +76,14 @@ async def init() -> None:
         await db.execute("CREATE TABLE IF NOT EXISTS checks "
                          "(id INTEGER PRIMARY KEY, user_id INTEGER, target TEXT, verdict TEXT, created REAL)")
         await db.execute("CREATE INDEX IF NOT EXISTS checks_user ON checks (user_id, id)")
+        await db.execute("CREATE INDEX IF NOT EXISTS usage_day ON usage (day)")
+        await db.execute("CREATE TABLE IF NOT EXISTS referral_edges "
+                         "(invitee_id INTEGER PRIMARY KEY, inviter_id INTEGER NOT NULL, "
+                         "captured_at REAL NOT NULL, confirmed_at REAL)")
+        await db.execute("CREATE INDEX IF NOT EXISTS referral_inviter ON referral_edges (inviter_id, confirmed_at)")
+        await db.execute("CREATE TABLE IF NOT EXISTS referral_milestones "
+                         "(inviter_id INTEGER NOT NULL, milestone INTEGER NOT NULL, "
+                         "awarded_at REAL, awarded_until REAL, PRIMARY KEY (inviter_id, milestone))")
 
 
 async def _user_field(user_id: int, column: str):
@@ -52,7 +94,8 @@ async def _user_field(user_id: int, column: str):
 
 
 async def get_user(user_id: int) -> tuple:
-    return bool(await _user_field(user_id, "verified")), await _user_field(user_id, "lang")
+    rows = await _rows("SELECT verified, lang FROM users WHERE id = ?", user_id)
+    return (bool(rows[0][0]), rows[0][1]) if rows else (False, None)
 
 
 async def get_alert_mode(user_id: int) -> str:
@@ -187,15 +230,135 @@ async def extend_premium(user_id: int, days: float) -> float:
 
 
 async def add_referral(user_id: int, limit: int) -> bool:
-    count = await _user_field(user_id, "ref_count") or 0
-    if count >= limit:
+    """Legacy API: retain old counters; serialized increment for pre-milestone callers."""
+    if limit <= 0:
         return False
-    await save_user(user_id, "ref_count", count + 1)
-    return True
+    async with _db() as db:
+        cur = await db.execute("INSERT INTO users (id, ref_count) VALUES (?, 1) "
+                               "ON CONFLICT(id) DO UPDATE SET ref_count = COALESCE(ref_count, 0) + 1 "
+                               "WHERE COALESCE(ref_count, 0) < ?", (user_id, limit))
+        return cur.rowcount == 1
 
 
-def _today() -> str:
-    return time.strftime("%Y-%m-%d", time.gmtime())
+def _valid_user_id(user_id: int) -> bool:
+    return type(user_id) is int and 0 < user_id < 2**52
+
+
+@dataclass(frozen=True)
+class ReferralProgress:
+    confirmed: int
+    historical: int
+    total: int
+    earned_months: int
+
+    @property
+    def progress(self) -> int:
+        return self.confirmed % REFERRAL_GOAL
+
+    @property
+    def until_next(self) -> int:
+        return REFERRAL_GOAL - self.progress
+
+    @property
+    def pending_months(self) -> int:
+        return self.confirmed // REFERRAL_GOAL * REFERRAL_MONTHS - self.earned_months
+
+
+@dataclass(frozen=True)
+class ReferralConfirmation:
+    inviter_id: int
+    confirmed: int
+    awarded_until: float | None
+    awarded_months: int = 0
+    pending_months: int = 0
+
+    @property
+    def progress(self) -> int:
+        return self.confirmed % REFERRAL_GOAL
+
+    @property
+    def until_next(self) -> int:
+        return REFERRAL_GOAL - self.progress
+
+
+async def capture_referral(invitee_id: int, inviter_id: int) -> bool:
+    """Record only the first valid invitation before verification; persistent across restarts."""
+    if not (_valid_user_id(invitee_id) and _valid_user_id(inviter_id)) or invitee_id == inviter_id:
+        return False
+    async with _db() as db:
+        await db.execute("BEGIN IMMEDIATE")
+        cur = await db.execute(
+            "INSERT OR IGNORE INTO referral_edges (invitee_id, inviter_id, captured_at) "
+            "SELECT ?, ?, ? WHERE EXISTS (SELECT 1 FROM users WHERE id = ? AND verified = 1) "
+            "AND NOT EXISTS (SELECT 1 FROM users WHERE id = ? AND verified = 1)",
+            (invitee_id, inviter_id, time.time(), inviter_id, invitee_id))
+        return cur.rowcount == 1
+
+
+async def confirm_user_with_referral(user_id: int) -> ReferralConfirmation | None:
+    """Verify a newly confirmed user and reward their recorded inviter in one transaction."""
+    if not _valid_user_id(user_id):
+        raise ValueError("Invalid Telegram user ID")
+    async with _db() as db:
+        await db.execute("BEGIN IMMEDIATE")
+        # Return without paying again even if updates or CAPTCHA callbacks are redelivered.
+        cur = await db.execute("INSERT INTO users (id, verified) VALUES (?, 1) "
+                               "ON CONFLICT(id) DO UPDATE SET verified = 1 WHERE verified = 0", (user_id,))
+        if cur.rowcount != 1:
+            return None
+        now = time.time()
+        async with db.execute("SELECT inviter_id FROM referral_edges WHERE invitee_id = ? AND confirmed_at IS NULL",
+                              (user_id,)) as cur:
+            edge = await cur.fetchone()
+        if not edge:
+            return None
+        inviter = edge[0]
+        await db.execute("UPDATE referral_edges SET confirmed_at = ? WHERE invitee_id = ?", (now, user_id))
+        await db.execute("UPDATE users SET ref_count = COALESCE(ref_count, 0) + 1 WHERE id = ?", (inviter,))
+        async with db.execute("SELECT COUNT(*) FROM referral_edges WHERE inviter_id = ? AND confirmed_at IS NOT NULL",
+                              (inviter,)) as cur:
+            confirmed = (await cur.fetchone())[0]
+        if confirmed % REFERRAL_GOAL == 0:
+            await db.execute("INSERT OR IGNORE INTO referral_milestones (inviter_id, milestone) VALUES (?, ?)",
+                             (inviter, confirmed // REFERRAL_GOAL))
+        async with db.execute("SELECT milestone FROM referral_milestones WHERE inviter_id = ? AND awarded_at IS NULL "
+                              "ORDER BY milestone", (inviter,)) as cur:
+            pending = await cur.fetchall()
+        awarded_until = None
+        awarded = 0
+        if pending:
+            async with db.execute("SELECT premium_until FROM users WHERE id = ?", (inviter,)) as cur:
+                current = await cur.fetchone()
+            start = max((current and current[0]) or 0, now)
+            for (milestone,) in pending:
+                try:
+                    start = premium_expiry(start, REFERRAL_MONTHS, "months")
+                except ValueError:
+                    # An extreme manual grant near year 9999 must not lose a milestone or block CAPTCHA.
+                    # Its outstanding reward stays recorded for reconciliation on a later confirmation.
+                    break
+                await db.execute("UPDATE referral_milestones SET awarded_at = ?, awarded_until = ? "
+                                 "WHERE inviter_id = ? AND milestone = ?", (now, start, inviter, milestone))
+                awarded += REFERRAL_MONTHS
+                awarded_until = start
+            if awarded_until is not None:
+                await db.execute("UPDATE users SET premium_until = ? WHERE id = ?", (awarded_until, inviter))
+        return ReferralConfirmation(inviter, confirmed, awarded_until, awarded,
+                                    len(pending) * REFERRAL_MONTHS - awarded)
+
+
+async def referral_progress(user_id: int) -> ReferralProgress:
+    rows = await _rows(
+        "SELECT COALESCE((SELECT ref_count FROM users WHERE id = ?), 0), "
+        "(SELECT COUNT(*) FROM referral_edges WHERE inviter_id = ? AND confirmed_at IS NOT NULL), "
+        "(SELECT COUNT(*) FROM referral_milestones WHERE inviter_id = ? AND awarded_at IS NOT NULL)",
+        user_id, user_id, user_id)
+    total, confirmed, awards = rows[0]
+    return ReferralProgress(confirmed, max(0, total - confirmed), max(total, confirmed), awards * REFERRAL_MONTHS)
+
+
+def _today(now: float | None = None) -> str:
+    return time.strftime("%Y-%m-%d", time.gmtime(time.time() if now is None else now))
 
 
 async def used_today(user_id: int) -> int:
@@ -203,11 +366,44 @@ async def used_today(user_id: int) -> int:
     return rows[0][0] if rows else 0
 
 
-async def count_usage(user_id: int) -> None:
+async def account_usage(user_id: int) -> tuple[float, int, float]:
+    """Consistent expiry and UTC-day usage in one query, plus the snapshot timestamp."""
+    now = time.time()
+    rows = await _rows("SELECT COALESCE((SELECT premium_until FROM users WHERE id = ?), 0), "
+                       "COALESCE((SELECT n FROM usage WHERE user_id = ? AND day = ?), 0)",
+                       user_id, user_id, _today(now))
+    return rows[0][0], rows[0][1], now
+
+
+async def reserve_check(user_id: int, daily_limit: int, *, unlimited: bool = False) -> bool:
+    """Reserve one scan atomically; assess Premium and its UTC-day quota under the same lock."""
+    if type(daily_limit) is not int or daily_limit < 0:
+        raise ValueError("Invalid daily quota")
     async with _db() as db:
-        await db.execute("INSERT INTO usage (user_id, day, n) VALUES (?, ?, 1) "
-                         "ON CONFLICT(user_id, day) DO UPDATE SET n = n + 1", (user_id, _today()))
-        await db.execute("DELETE FROM usage WHERE day < ?", (_today(),))
+        await db.execute("BEGIN IMMEDIATE")
+        now = time.time()
+        day = _today(now)
+        if not unlimited:
+            async with db.execute("SELECT premium_until FROM users WHERE id = ?", (user_id,)) as cur:
+                row = await cur.fetchone()
+            unlimited = ((row and row[0]) or 0) > now
+        if unlimited:
+            await db.execute("INSERT INTO usage (user_id, day, n) VALUES (?, ?, 1) "
+                             "ON CONFLICT(user_id, day) DO UPDATE SET n = n + 1", (user_id, day))
+        else:
+            if daily_limit == 0:
+                return False
+            cur = await db.execute("INSERT INTO usage (user_id, day, n) VALUES (?, ?, 1) "
+                                   "ON CONFLICT(user_id, day) DO UPDATE SET n = n + 1 WHERE n < ?",
+                                   (user_id, day, daily_limit))
+            if cur.rowcount != 1:
+                return False
+        await db.execute("DELETE FROM usage WHERE day < ?", (day,))
+        return True
+
+
+async def count_usage(user_id: int) -> None:
+    await reserve_check(user_id, 0, unlimited=True)
 
 
 async def add_payment(charge_id: str, user_id: int, stars: int) -> bool:

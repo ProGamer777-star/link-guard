@@ -4,10 +4,13 @@ import time
 
 import storage
 
+QUOTE_TTL = 7 * 86400
+
 
 async def init() -> None:
     """Migration preserves all original users, charges and their refund flags."""
     async with storage._db() as db:
+        await db.execute("BEGIN IMMEDIATE")
         async with db.execute("PRAGMA table_info(payments)") as cur:
             columns = {row[1] for row in await cur.fetchall()}
         additions = {
@@ -22,6 +25,12 @@ async def init() -> None:
         await db.execute("CREATE TABLE IF NOT EXISTS premium_invoices "
                          "(payload TEXT PRIMARY KEY, user_id INTEGER NOT NULL, months INTEGER NOT NULL, "
                          "stars INTEGER NOT NULL, created REAL NOT NULL)")
+        async with db.execute("PRAGMA table_info(premium_invoices)") as cur:
+            quote_columns = {row[1] for row in await cur.fetchall()}
+        # Old quotes predate tracking; their checkout outcome is unknown. Never purge them.
+        for column, declaration in (("tracked", "INTEGER NOT NULL DEFAULT 0"), ("checkout_at", "REAL")):
+            if column not in quote_columns:
+                await db.execute(f"ALTER TABLE premium_invoices ADD COLUMN {column} {declaration}")
         await db.execute("CREATE TABLE IF NOT EXISTS premium_legacy_approvals "
                          "(user_id INTEGER NOT NULL, stars INTEGER NOT NULL, PRIMARY KEY (user_id, stars))")
         await db.execute("CREATE TABLE IF NOT EXISTS premium_unverified_payments "
@@ -29,6 +38,9 @@ async def init() -> None:
                          "stars INTEGER NOT NULL, payload TEXT NOT NULL, created REAL NOT NULL)")
         await db.execute("CREATE INDEX IF NOT EXISTS payments_user_kind ON payments (user_id, kind)")
         await db.execute("CREATE INDEX IF NOT EXISTS payments_invoice ON payments (invoice_payload)")
+        await db.execute("CREATE INDEX IF NOT EXISTS premium_quote_retention ON premium_invoices (tracked, checkout_at, created)")
+        await db.execute("CREATE INDEX IF NOT EXISTS unverified_quote ON premium_unverified_payments (payload)")
+        await _cleanup_stale(db, time.time())
 
 
 async def _one(db, sql: str, *args):
@@ -36,13 +48,33 @@ async def _one(db, sql: str, *args):
         return await cur.fetchone()
 
 
+async def _cleanup_stale(db, now: float) -> int:
+    # Never discard evidence that could be needed to grant, reconcile or refund a paid receipt.
+    cur = await db.execute(
+        "DELETE FROM premium_invoices WHERE tracked = 1 AND checkout_at IS NULL AND created < ? "
+        "AND NOT EXISTS (SELECT 1 FROM payments WHERE invoice_payload = premium_invoices.payload) "
+        "AND NOT EXISTS (SELECT 1 FROM premium_unverified_payments WHERE payload = premium_invoices.payload)",
+        (now - QUOTE_TTL,))
+    return cur.rowcount
+
+
+async def cleanup_stale_quotes() -> int:
+    """Purge only new, never-approved, receipt-free invoice quotes older than seven days."""
+    async with storage._db() as db:
+        await db.execute("BEGIN IMMEDIATE")
+        return await _cleanup_stale(db, time.time())
+
+
 async def create_invoice(user_id: int, months: int, stars: int) -> str:
     if months not in (1, 3, 12, 24) or not 1 <= stars <= 10000:
         raise ValueError("Invalid Premium quote")
     payload = "p1:" + secrets.token_urlsafe(24)
     async with storage._db() as db:
-        await db.execute("INSERT INTO premium_invoices VALUES (?, ?, ?, ?, ?)",
-                         (payload, user_id, months, stars, time.time()))
+        await db.execute("BEGIN IMMEDIATE")
+        now = time.time()
+        await _cleanup_stale(db, now)
+        await db.execute("INSERT INTO premium_invoices (payload,user_id,months,stars,created,tracked) "
+                         "VALUES (?, ?, ?, ?, ?, 1)", (payload, user_id, months, stars, now))
     return payload
 
 
@@ -52,9 +84,34 @@ async def invoice(payload: str, *, unpaid_only: bool = False):
         return None
     async with storage._db() as db:
         sql = "SELECT user_id, months, stars FROM premium_invoices WHERE payload = ?"
+        args = (payload,)
         if unpaid_only:
-            sql += " AND NOT EXISTS (SELECT 1 FROM payments WHERE invoice_payload = premium_invoices.payload)"
-        return await _one(db, sql, payload)
+            sql += (" AND (tracked = 0 OR created >= ?) "
+                    "AND NOT EXISTS (SELECT 1 FROM payments WHERE invoice_payload = premium_invoices.payload)")
+            args += (time.time() - QUOTE_TTL,)
+        return await _one(db, sql, *args)
+
+
+async def approve_prepaid(payload: str, user_id: int, stars: int) -> bool:
+    """Before answering pre-checkout OK, persist the approval under the retention lock."""
+    if not payload.startswith("p1:") or not 1 <= stars <= 10000:
+        return False
+    async with storage._db() as db:
+        await db.execute("BEGIN IMMEDIATE")
+        now = time.time()
+        quote = await _one(db, "SELECT user_id, months, stars FROM premium_invoices WHERE payload = ? "
+                           "AND (tracked = 0 OR created >= ?) "
+                           "AND NOT EXISTS (SELECT 1 FROM payments WHERE invoice_payload = premium_invoices.payload)",
+                           payload, now - QUOTE_TTL)
+        if not quote or quote[0] != user_id or quote[2] != stars or quote[1] not in (1, 3, 12, 24):
+            return False
+        try:
+            storage.premium_expiry(max(now, await _expiry(db, user_id)), quote[1], "months")
+        except ValueError:
+            return False
+        await db.execute("UPDATE premium_invoices SET checkout_at = COALESCE(checkout_at, ?) WHERE payload = ?",
+                         (now, payload))
+        return True
 
 
 async def _expiry(db, user_id: int) -> float:
@@ -122,6 +179,7 @@ async def _valid_legacy_price(db, user_id: int, stars: int, current_price: int, 
 async def approve_legacy(user_id: int, stars: int, current_price: int) -> bool:
     """Support old invoices/renewals at their known historical amount, and persist approval."""
     async with storage._db() as db:
+        await db.execute("BEGIN IMMEDIATE")
         if not await _valid_legacy_price(db, user_id, stars, current_price, approved=False):
             return False
         await db.execute("INSERT OR IGNORE INTO premium_legacy_approvals VALUES (?, ?)", (user_id, stars))
