@@ -55,16 +55,21 @@ def describe(result: checker.FileResult, lang: str) -> dict:
               if type(value := stats.get(key)) is int and 0 <= value <= 100000}
     digest = result.sha256 if isinstance(result.sha256, str) and SHA256.fullmatch(result.sha256) else None
     scan = result.inspection
+    labels = TEXTS[lang]["file_flags"]
+    scan_scope = ("content_complete" if scan.complete else "content_partial") if scan is not None else ("hash_metadata" if digest else "metadata")
     inspection = None if scan is None else {
         "complete": scan.complete, "files": scan.files, "entries": scan.entries,
         "archives": scan.archives, "expanded": scan.expanded, "skipped": scan.skipped,
         "finding_count": scan.finding_count,
+        "reviewed_count": len(scan.reviewed), "reviewed_truncated": scan.files > len(scan.reviewed),
+        "findings_truncated": scan.finding_count > len(scan.findings),
+        "issues": [{"code": code, "text": labels.get(code, labels["incomplete_title"])} for code in sorted(scan.issues)[:24]],
         "reviewed": [{"name": "".join(c for c in path if not unicodedata.category(c).startswith("C"))[:200], "size": size} for path, size in scan.reviewed],
         "findings": [{"name": "".join(c for c in path if not unicodedata.category(c).startswith("C"))[:200],
                       "text": TEXTS[lang]["file_flags"].get("archive_finding_" + code, code)}
                      for code, path in scan.findings],
     }
-    return {"inspection": inspection, "risk_indicators": checker.file_has_risk_indicators(result), "name": clean_name(result.name) or "file", "size": max(0, result.size), "mime": clean_mime(result.mime),
+    return {"inspection": inspection, "scope": scan_scope, "risk_indicators": checker.file_has_risk_indicators(result), "name": clean_name(result.name) or "file", "size": max(0, result.size), "mime": clean_mime(result.mime),
             "extension": str(result.ext)[:24], "sha256": digest, "reputation": counts or None,
             "flags": flag_texts(result, lang), "requires_selection": digest is None}
 

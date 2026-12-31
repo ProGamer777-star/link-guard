@@ -242,6 +242,23 @@ class StaticURLTests(unittest.IsolatedAsyncioTestCase):
 
 
 class FileTriageTests(unittest.IsolatedAsyncioTestCase):
+    async def test_missing_advertised_size_is_replaced_only_by_completed_read(self):
+        data = b"benign local document"
+        async def download(_file_id, *, destination):
+            destination.write(data)
+        bot = SimpleNamespace(download=AsyncMock(side_effect=download))
+        for advertised in (None, 0):
+            result = await checker.check_file(bot, message_file("fixture.txt", "text/plain", advertised),
+                                              inspect_content=True)
+            self.assertTrue(result.downloaded)
+            self.assertEqual(result.size, len(data))
+            self.assertEqual(result.sha256, hashlib.sha256(data).hexdigest())
+        mismatched = await checker.check_file(bot, message_file("fixture.txt", "text/plain", 5),
+                                             inspect_content=True)
+        self.assertFalse(mismatched.downloaded)
+        self.assertIn("download_fail", file_codes(mismatched))
+        self.assertEqual(mismatched.size, 5)
+
     async def test_metadata_only_without_key_never_downloads(self):
         bot = SimpleNamespace(download=AsyncMock())
         result = await checker.check_file(bot, message_file("photo.png", "image/png"))

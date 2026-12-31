@@ -17,6 +17,7 @@ import aiosqlite
 # С Railway Volume данные переживают редеплой
 DB_PATH = Path(os.getenv("RAILWAY_VOLUME_MOUNT_PATH") or ".") / "linkguard.db"
 HISTORY_LIMIT = 100  # записей на пользователя
+CHECK_KINDS = ("link", "file", "qr")
 REFERRAL_GOAL = 5
 REFERRAL_MONTHS = 1
 logger = logging.getLogger(__name__)
@@ -74,7 +75,12 @@ async def init() -> None:
                          "(charge_id TEXT PRIMARY KEY, user_id INTEGER, stars INTEGER, "
                          "created REAL, refunded INTEGER NOT NULL DEFAULT 0)")
         await db.execute("CREATE TABLE IF NOT EXISTS checks "
-                         "(id INTEGER PRIMARY KEY, user_id INTEGER, target TEXT, verdict TEXT, created REAL)")
+                         "(id INTEGER PRIMARY KEY, user_id INTEGER, target TEXT, verdict TEXT, created REAL, kind TEXT)")
+        async with db.execute("PRAGMA table_info(checks)") as cur:
+            check_columns = {row[1].lower() for row in await cur.fetchall()}
+        if "kind" not in check_columns:
+            # Existing rows deliberately retain NULL: names do not prove source type.
+            await db.execute("ALTER TABLE checks ADD COLUMN kind TEXT")
         await db.execute("CREATE INDEX IF NOT EXISTS checks_user ON checks (user_id, id)")
         await db.execute("CREATE INDEX IF NOT EXISTS usage_day ON usage (day)")
         await db.execute("CREATE TABLE IF NOT EXISTS referral_edges "
@@ -124,6 +130,29 @@ async def record_user_identity(user_id: int, username: str | None) -> None:
                          (user_id, normalize_username(username)))
 
 
+async def remember_web_identity_candidate(user_id: int, username: str) -> None:
+    """Remember a signed, opted-in Mini App's first observed username only.
+
+    An older still-valid launch may be replayed. Never replace a chat
+    observation or claim a username already associated with another account.
+    Admin lookup must still confirm the live Telegram chat and username.
+    """
+    if type(user_id) is not int or not 0 < user_id < 2**52 or not isinstance(username, str):
+        return
+    candidate = normalize_username(username)
+    if candidate is None:
+        return
+    async with _db() as db:
+        # The common refresh of an already-known account stays read-only.
+        async with db.execute("SELECT 1 FROM user_identities WHERE user_id = ? OR username = ? LIMIT 1",
+                              (user_id, candidate)) as cur:
+            if await cur.fetchone():
+                return
+        # The uniqueness constraints still handle a concurrent chat update.
+        await db.execute("INSERT OR IGNORE INTO user_identities (user_id, username) VALUES (?, ?)",
+                         (user_id, candidate))
+
+
 async def user_id_by_username(username: str) -> int | None:
     name = normalize_username(username)
     if name is None:
@@ -132,10 +161,12 @@ async def user_id_by_username(username: str) -> int | None:
     return rows[0][0] if rows else None
 
 
-async def add_check(user_id: int, target: str, verdict: str) -> None:
+async def add_check(user_id: int, target: str, verdict: str, *, kind: str | None = None) -> None:
+    if kind is not None and (not isinstance(kind, str) or kind not in CHECK_KINDS):
+        raise ValueError("Check kind must be link, file, qr or None")
     async with _db() as db:
-        await db.execute("INSERT INTO checks (user_id, target, verdict, created) VALUES (?, ?, ?, ?)",
-                         (user_id, target[:100], verdict, time.time()))
+        await db.execute("INSERT INTO checks (user_id, target, verdict, created, kind) VALUES (?, ?, ?, ?, ?)",
+                         (user_id, target[:100], verdict, time.time(), kind))
         await db.execute("DELETE FROM checks WHERE user_id = ? AND id NOT IN "
                          "(SELECT id FROM checks WHERE user_id = ? ORDER BY id DESC LIMIT ?)",
                          (user_id, user_id, HISTORY_LIMIT))
@@ -151,6 +182,61 @@ async def history(user_id: int, limit: int = 8) -> tuple:
                               "ORDER BY id DESC LIMIT ?", (user_id, limit)) as cur:
             last = await cur.fetchall()
     return counts, last
+
+
+async def history_with_kind(user_id: int, limit: int = HISTORY_LIMIT) -> list:
+    """Newest retained own rows and an exact source kind, or None when unknown."""
+    if type(limit) is not int or limit < 0:
+        raise ValueError("History row limit must be a nonnegative integer")
+    return await _rows(
+        "SELECT target, verdict, created, CASE WHEN kind IN ('link','file','qr') THEN kind ELSE NULL END "
+        "FROM checks WHERE user_id = ? ORDER BY id DESC LIMIT ?",
+        user_id, min(limit, HISTORY_LIMIT),
+    )
+
+
+async def history_verdict_counts(user_id: int) -> dict:
+    """Counts-only export: query no targets, timestamps or other users' rows."""
+    rows = await _rows(
+        "SELECT CASE WHEN verdict IN ('safe','warning','danger') THEN verdict ELSE 'unknown' END, COUNT(*) "
+        "FROM (SELECT verdict FROM checks WHERE user_id = ? ORDER BY id DESC LIMIT ?) GROUP BY 1",
+        user_id, HISTORY_LIMIT,
+    )
+    return dict(rows)
+
+
+async def history_activity(user_id: int, days: int, *, now: float | None = None) -> dict:
+    """Calendar-day counts in UTC from retained history only; never fetch targets."""
+    if type(days) is not int or days not in (7, 30):
+        raise ValueError("Activity period must be 7 or 30 calendar days")
+    current = time.time() if now is None else now
+    if type(current) not in (int, float) or not math.isfinite(current):
+        raise ValueError("Activity requires a finite UTC timestamp")
+    today = math.floor(current / 86400)
+    first = today - days + 1
+    dates = {day: datetime.fromtimestamp(day * 86400, timezone.utc).date().isoformat()
+             for day in range(first, today + 1)}
+    daily = dict.fromkeys(dates.values(), 0)
+    totals = dict.fromkeys(("safe", "warning", "danger", "unknown"), 0)
+    kind_totals = dict.fromkeys((*CHECK_KINDS, "unknown"), 0)
+    # Limit the retained rows before filtering by time. Only dated, numeric
+    # records in the chosen UTC period count; future/legacy undated rows do not.
+    # SQLite's integer cast truncates toward zero, so subtract the fractional
+    # negative case to obtain a true calendar-day floor even before 1970.
+    rows = await _rows(
+        "SELECT CAST(created / 86400 AS INTEGER) - (created / 86400 < CAST(created / 86400 AS INTEGER)), "
+        "CASE WHEN verdict IN ('safe','warning','danger') THEN verdict ELSE 'unknown' END, "
+        "CASE WHEN kind IN ('link','file','qr') THEN kind ELSE 'unknown' END, COUNT(*) "
+        "FROM (SELECT created, verdict, kind FROM checks WHERE user_id = ? ORDER BY id DESC LIMIT ?) "
+        "WHERE typeof(created) IN ('integer','real') AND created >= ? AND created <= ? GROUP BY 1, 2, 3",
+        user_id, HISTORY_LIMIT, first * 86400, current,
+    )
+    for day, verdict, kind, count in rows:
+        daily[dates[day]] += count
+        totals[verdict] += count
+        kind_totals[kind] += count
+    return {"days": days, "start": dates[first], "end": dates[today],
+            "totals": totals, "daily": daily, "kind_totals": kind_totals}
 
 
 async def clear_history(user_id: int) -> None:

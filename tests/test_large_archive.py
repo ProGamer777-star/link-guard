@@ -67,6 +67,66 @@ class UploadRegistryTests(unittest.TestCase):
             path=a.path;now[0]=uploads.IDLE_TTL+1;store.cleanup();self.assertFalse(path.exists())
             self.assertIsNone(store.current)
 
+    def test_diagnostics_returns_only_coarse_resource_facts(self):
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as d:
+            store=uploads.Uploads(root=d,max_size=650*scan.MiB,disk_budget=768*scan.MiB)
+            with patch.object(uploads.shutil,"disk_usage",return_value=SimpleNamespace(free=scan.DISK_RESERVE+200*scan.MiB)):
+                data=store.diagnostics()
+                self.assertEqual(set(data),{"enabled","busy","configured_max_bytes","disk_budget_bytes","available_limit_bytes","disk_free_bytes"})
+                self.assertTrue(data["enabled"])
+                self.assertFalse(data["busy"])
+                self.assertEqual(data["available_limit_bytes"],200*scan.MiB)
+                job=store.start(1,"private.txt",1,"text/plain")
+                data=store.diagnostics()
+                self.assertTrue(data["busy"])
+                self.assertEqual(data["available_limit_bytes"],650*scan.MiB)
+                self.assertNotIn("private.txt",str(data))
+                self.assertNotIn(job.token,str(data))
+                store.remove(job)
+            with patch.object(uploads.shutil,"disk_usage",side_effect=OSError("unavailable")):
+                data=store.diagnostics()
+                self.assertIsNone(data["disk_free_bytes"])
+                self.assertEqual(data["available_limit_bytes"],0)
+
+    def test_absolute_lifetime_does_not_extend_with_recent_chunks(self):
+        with tempfile.TemporaryDirectory() as d,patch.object(uploads,"CHUNK_SIZE",1):
+            clock=[0.0]
+            store=uploads.Uploads(root=d,clock=lambda:clock[0],max_size=10,disk_budget=10)
+            job=store.start(1,"note.txt",9,"text/plain")
+            for i in range(5):
+                clock[0]=(i+1)*9*60-1
+                self.assertIs(store.get(1,job.token),job)
+                self.assertEqual(store.append(job,i,b"x"),i+1)
+            # Even with a just-committed chunk, the total 45-minute cap wins.
+            clock[0]=uploads.ABS_TTL+1
+            self.assertLess(clock[0]-job.touched,uploads.IDLE_TTL)
+            with self.assertRaises(uploads.UploadError) as e:
+                store.get(1,job.token)
+            self.assertEqual(e.exception.status,404)
+            self.assertIsNone(store.current)
+            self.assertFalse(job.path.exists())
+
+    def test_advertised_limit_respects_disk_reserve_even_if_disk_query_fails(self):
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as d:
+            store=uploads.Uploads(root=d,max_size=650*scan.MiB,disk_budget=768*scan.MiB)
+            with patch.object(uploads.shutil,"disk_usage",return_value=SimpleNamespace(free=scan.DISK_RESERVE+200*scan.MiB)):
+                self.assertEqual(store.available_limit,200*scan.MiB)
+                self.assertEqual(store.limit,650*scan.MiB)
+                with self.assertRaises(uploads.UploadError) as e:
+                    store.start(1,"too-big.zip",201*scan.MiB,"application/zip")
+                self.assertEqual(e.exception.status,507)
+            with patch.object(uploads.shutil,"disk_usage",side_effect=OSError("unavailable")):
+                self.assertEqual(store.available_limit,0)
+            with patch.object(uploads.shutil,"disk_usage",return_value=SimpleNamespace(free=scan.DISK_RESERVE+10*scan.MiB)):
+                self.assertEqual(store.available_limit,10*scan.MiB)
+                job=store.start(1,"note.txt",1,"text/plain")
+                # Other accounts see the nominal limit until the one occupied slot is released.
+                self.assertEqual(store.available_limit,650*scan.MiB)
+                store.remove(job)
+                self.assertEqual(store.available_limit,10*scan.MiB)
+
     def test_stale_temp_directory_is_reaped_without_touching_other_paths(self):
         with tempfile.TemporaryDirectory() as d:
             root=Path(d);stale=root/'antiscam-upload-old';stale.mkdir();(stale/'payload').write_bytes(b'temporary')

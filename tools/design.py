@@ -1,6 +1,7 @@
 """Render AntiScam's localized media without a browser, network or AI imagery.
 
 Usage: python tools/design.py [--output assets] [--skip-stickers]
+       python tools/design.py --screens menu file history [--output assets]
 Requires Pillow, Inter (regular + bold; see font_paths), and ffmpeg with libvpx-vp9
 for transparent video stickers. Set ANTISCAM_FONT_DIR for a custom font location.
 """
@@ -11,6 +12,7 @@ import os
 import shutil
 import subprocess
 from functools import lru_cache
+from io import BytesIO
 from pathlib import Path
 from PIL import Image, ImageDraw, ImageFont
 
@@ -32,11 +34,11 @@ BRAND = "AntiScam"
 COPY = {
     "ru": {
         "menu": ("Проверяйте.\nНе рискуйте.", "Ссылки, файлы, QR-коды и подозрительные сообщения.", "Ссылки  /  Файлы  /  QR  /  Текст"),
-        "link": ("Проверка\nссылок", "Узнайте о рисках до перехода на сайт.", "Домен  /  SSL  /  Редиректы"),
+        "link": ("Проверка\nссылок", "Проверьте адрес, не открывая ссылку.", "Адрес  /  Признаки риска"),
         "file": ("Проверка\nфайлов", "Проверьте подозрительный файл перед открытием.", "APK  /  EXE  /  Архивы"),
         "connect": ("Защита\nчатов", "Предупреждения об опасных сообщениях.", "Личные чаты  /  Группы"),
         "guide": ("Гид по\nзащите", "Распознавайте обман и защищайте аккаунт.", "Правила безопасности"),
-        "history": ("История\nпроверок", "Все ваши проверки в одном месте.", "Результаты  /  Статистика"),
+        "history": ("История\nпроверок", "Недавние результаты и личные отчёты.", "Отчёты  /  TXT  /  JSON"),
         "premium": ("AntiScam\nPremium", "Безлимитные проверки и подробные отчёты.", "Защита чатов 24/7"),
         "lang": ("Выберите\nязык", "Настройте язык интерфейса.", "RU  /  EN  /  UA  /  ES"),
         "safe": ("Явных угроз\nне найдено", "Результат не гарантирует безопасность.", "Сохраняйте осторожность"),
@@ -44,7 +46,7 @@ COPY = {
         "danger": ("Высокий\nриск", "Не открывайте и не вводите данные.", "Не доверяйте содержимому"),
         "safety": ("Центр\nбезопасности", "Что делать, если вы столкнулись с мошенничеством.", "Инструкции  /  Действия"),
         "settings": ("Настройки\nбота", "Выберите язык и управляйте настройками.", "Язык  /  Приватность"),
-        "scam": ("Проверка\nсообщений", "Отправьте подозрительный текст для проверки.", "Признаки мошенничества"),
+        "scam": ("Проверка\nсообщений", "Пришлите подозрительный текст без личных данных.", "Признаки мошенничества"),
         "privacy": ("Данные и\nприватность", "Информация о данных и управление ими.", "Ваши данные  /  История"),
         "about": ("О проекте\nAntiScam", "Информация о проекте и его авторах.", "Команда  /  Контакты"),
         "campaign_referral": ("Пригласите\nдрузей", "Помогите близким вовремя заметить обман.", "Поделитесь AntiScam"),
@@ -53,11 +55,11 @@ COPY = {
     },
     "en": {
         "menu": ("Check first.\nStay safer.", "Check links, files, QR codes and suspicious messages.", "Links  /  Files  /  QR  /  Text"),
-        "link": ("Link\ncheck", "Look for risks before visiting a website.", "Domain  /  SSL  /  Redirects"),
+        "link": ("Link\ncheck", "Review an address without opening the link.", "Address  /  Risk indicators"),
         "file": ("File\ncheck", "Check suspicious files before opening them.", "APK  /  EXE  /  Archives"),
         "connect": ("Chat\nprotection", "Warnings about potentially harmful messages.", "Private chats  /  Groups"),
         "guide": ("Safety\nguide", "Spot scams and protect your account.", "Safety tips"),
-        "history": ("Check\nhistory", "All your checks in one place.", "Results  /  Statistics"),
+        "history": ("Check\nhistory", "Recent results and personal reports.", "Reports  /  TXT  /  JSON"),
         "premium": ("AntiScam\nPremium", "Unlimited checks and detailed reports.", "Chat protection 24/7"),
         "lang": ("Choose a\nlanguage", "Set the language of your interface.", "RU  /  EN  /  UA  /  ES"),
         "safe": ("No obvious\nthreats found", "A clean result cannot guarantee safety.", "Stay alert"),
@@ -65,7 +67,7 @@ COPY = {
         "danger": ("High\nrisk", "Do not open or enter any personal data.", "Do not trust the content"),
         "safety": ("Safety\ncenter", "What to do if you encounter a scam.", "Instructions  /  Next steps"),
         "settings": ("Bot\nsettings", "Set the language and manage your preferences.", "Language  /  Privacy"),
-        "scam": ("Message\ncheck", "Send suspicious text for a review.", "Scam indicators"),
+        "scam": ("Message\ncheck", "Send suspicious text without personal details.", "Scam indicators"),
         "privacy": ("Data and\nprivacy", "Learn about your data and manage it.", "Your data  /  History"),
         "about": ("About\nAntiScam", "Learn about the project and its creators.", "Team  /  Contacts"),
         "campaign_referral": ("Invite your\nfriends", "Help loved ones spot scams before they act.", "Share AntiScam"),
@@ -74,11 +76,11 @@ COPY = {
     },
     "uk": {
         "menu": ("Перевіряйте.\nНе ризикуйте.", "Посилання, файли, QR-коди й підозрілі повідомлення.", "Посилання  /  Файли  /  QR  /  Текст"),
-        "link": ("Перевірка\nпосилань", "Дізнайтеся про ризики до відвідування сайту.", "Домен  /  SSL  /  Редиректи"),
+        "link": ("Перевірка\nпосилань", "Перевірте адресу, не відкриваючи посилання.", "Адреса  /  Ознаки ризику"),
         "file": ("Перевірка\nфайлів", "Перевірте підозрілий файл перед відкриттям.", "APK  /  EXE  /  Архіви"),
         "connect": ("Захист\nчатів", "Попередження про небезпечні повідомлення.", "Особисті чати  /  Групи"),
         "guide": ("Гід із\nзахисту", "Розпізнавайте обман і захищайте акаунт.", "Правила безпеки"),
-        "history": ("Історія\nперевірок", "Усі ваші перевірки в одному місці.", "Результати  /  Статистика"),
+        "history": ("Історія\nперевірок", "Недавні результати й особисті звіти.", "Звіти  /  TXT  /  JSON"),
         "premium": ("AntiScam\nPremium", "Необмежені перевірки та детальні звіти.", "Захист чатів 24/7"),
         "lang": ("Оберіть\nмову", "Налаштуйте мову інтерфейсу.", "RU  /  EN  /  UA  /  ES"),
         "safe": ("Явних загроз\nне виявлено", "Результат не гарантує безпеку.", "Залишайтеся уважними"),
@@ -86,7 +88,7 @@ COPY = {
         "danger": ("Високий\nризик", "Не відкривайте і не вводьте дані.", "Не довіряйте вмісту"),
         "safety": ("Центр\nбезпеки", "Що робити, якщо ви зіткнулися із шахрайством.", "Інструкції  /  Дії"),
         "settings": ("Налаштування\nбота", "Оберіть мову та керуйте налаштуваннями.", "Мова  /  Приватність"),
-        "scam": ("Перевірка\nповідомлень", "Надішліть підозрілий текст на перевірку.", "Ознаки шахрайства"),
+        "scam": ("Перевірка\nповідомлень", "Надішліть підозрілий текст без особистих даних.", "Ознаки шахрайства"),
         "privacy": ("Дані та\nприватність", "Інформація про дані та керування ними.", "Ваші дані  /  Історія"),
         "about": ("Про проєкт\nAntiScam", "Інформація про проєкт і його авторів.", "Команда  /  Контакти"),
         "campaign_referral": ("Запросіть\nдрузів", "Допоможіть близьким вчасно помітити обман.", "Поділіться AntiScam"),
@@ -95,11 +97,11 @@ COPY = {
     },
     "es": {
         "menu": ("Revisa antes.\nEvita riesgos.", "Revisa enlaces, archivos, QR y mensajes sospechosos.", "Enlaces  /  Archivos  /  QR  /  Texto"),
-        "link": ("Revisión de\nenlaces", "Busca riesgos antes de visitar una web.", "Dominio  /  SSL  /  Redirecciones"),
+        "link": ("Revisión de\nenlaces", "Revisa una dirección sin abrir el enlace.", "Dirección  /  Señales de riesgo"),
         "file": ("Revisión de\narchivos", "Revisa los archivos sospechosos antes de abrirlos.", "APK  /  EXE  /  Archivos"),
         "connect": ("Protección\nde chats", "Avisos sobre mensajes potencialmente dañinos.", "Chats privados  /  Grupos"),
         "guide": ("Guía de\nseguridad", "Detecta estafas y protege tu cuenta.", "Consejos de seguridad"),
-        "history": ("Historial de\nrevisiones", "Todas tus revisiones en un mismo lugar.", "Resultados  /  Estadísticas"),
+        "history": ("Historial de\nrevisiones", "Resultados recientes e informes personales.", "Informes  /  TXT  /  JSON"),
         "premium": ("AntiScam\nPremium", "Revisiones sin límite e informes detallados.", "Protección de chats 24/7"),
         "lang": ("Elige un\nidioma", "Configura el idioma de la interfaz.", "RU  /  EN  /  UA  /  ES"),
         "safe": ("Sin amenazas\nevidentes", "Un resultado limpio no garantiza la seguridad.", "Mantén la atención"),
@@ -107,7 +109,7 @@ COPY = {
         "danger": ("Riesgo\nalto", "No lo abras ni introduzcas tus datos.", "No confíes en el contenido"),
         "safety": ("Centro de\nseguridad", "Qué hacer si te encuentras con una estafa.", "Instrucciones  /  Pasos"),
         "settings": ("Ajustes\ndel bot", "Elige el idioma y gestiona las preferencias.", "Idioma  /  Privacidad"),
-        "scam": ("Revisión de\nmensajes", "Envía un texto sospechoso para revisarlo.", "Indicios de estafa"),
+        "scam": ("Revisión de\nmensajes", "Envía el texto sospechoso sin datos personales.", "Indicios de estafa"),
         "privacy": ("Datos y\nprivacidad", "Consulta y gestiona la información de tus datos.", "Tus datos  /  Historial"),
         "about": ("Acerca de\nAntiScam", "Conoce el proyecto y a sus creadores.", "Equipo  /  Contactos"),
         "campaign_referral": ("Invita a tus\namigos", "Ayuda a tus seres queridos a detectar estafas.", "Comparte AntiScam"),
@@ -399,7 +401,350 @@ def stamp(im, box, name, color):
     im.paste(icon,(cx-icon.width//2,cy-icon.height//2),icon)
 
 
+# The primary covers use the Mini App's lab and paper visual language. These
+# are cover illustrations, not simulated scan results or status indicators.
+LAB_SCREENS = ("menu", "file", "history", "premium", "safety", "safe", "warning", "danger", "link", "scam",
+               "settings", "privacy", "guide", "about", "connect", "lang",
+               "campaign_daily", "campaign_news", "campaign_referral")
+LAB_DARK = "#101A16"
+LAB_ACCENT = "#B9EB8F"
+VERDICT_COLORS = {
+    "safe": ("#E5F0E5", "#CEE4D4", GREEN, "#B2CCB9"),
+    "warning": ("#FFF0D5", "#F5DEB0", AMBER, "#D7BF91"),
+    "danger": ("#FCE7E1", "#F2CBC4", RED, "#E4B7AF"),
+}
+
+
+def lab_menu_art(im):
+    d = ImageDraw.Draw(im)
+    d.polygon([(910,0),(1280,0),(1280,720),(780,720)],fill="#1D2C24")
+    d.polygon([(1170,0),(1280,0),(1280,720),(1040,720)],fill="#253B2D")
+    for y in (144,576):
+        x = round(910 - 130*y/720)
+        d.line([(x,y),(1280,y)],fill="#41584A",width=2)
+    for x in (974,1144):
+        d.line([(x,132),(x,156)],fill="#78907A",width=3)
+        d.line([(x,564),(x,588)],fill="#78907A",width=3)
+    # Familiar mark in open space rather than a second icon inside a tile.
+    icon = glyph("menu",LAB_ACCENT,426)
+    im.paste(icon,(831,148),icon)
+
+
+def lab_file_art(im):
+    d = ImageDraw.Draw(im)
+    d.rectangle((864,0,1280,720),fill=LAB_DARK)
+    # Folded paper specimen, with a large inspection lens in the foreground.
+    paper = [(923,175),(1118,175),(1193,250),(1193,535),(923,535)]
+    d.polygon([(x+13,y+13) for x,y in paper],fill="#263E2F")
+    d.polygon(paper,fill=LAB_ACCENT)
+    d.polygon([(1118,175),(1118,250),(1193,250)],fill="#92C777")
+    for y,x2 in ((278,1076),(316,1105),(354,1054)):
+        d.rounded_rectangle((958,y, x2,y+12),radius=6,fill="#283D2E")
+    # The lens deliberately has no check mark or scan outcome inside it.
+    d.line([(1169,496),(1239,566)],fill="#E9F4E6",width=24)
+    d.ellipse((1048,375,1191,518),fill="#294437",outline="#EFF7EA",width=10)
+    d.arc((1065,392,1174,501),206,286,fill="#A0C6AA",width=5)
+
+
+def lab_history_art(im):
+    d = ImageDraw.Draw(im)
+    # Offset stack of paper receipts; the rows represent records, not scores.
+    d.polygon([(906,156),(1187,156),(1187,535),(906,535)],fill="#81A289")
+    points = [(884,177),(1165,177),(1165,557)]
+    for x in range(1165,884,-14):
+        points.extend([(x-7,565),(max(x-14,884),557)])
+    points.extend([(884,557),(884,177)])
+    d.polygon([(x+7,y+8) for x,y in points],fill="#B7CBB7")
+    d.polygon(points,fill="#FAFCF4")
+    d.rounded_rectangle((920,213,1018,232),radius=7,fill=INK)
+    d.line([(920,258),(1129,258)],fill="#CBD7CA",width=3)
+    for y,end in ((286,1110),(354,1080),(422,1129)):
+        d.ellipse((920,y,948,y+28),outline=GREEN,width=5)
+        d.rounded_rectangle((965,y+2,end,y+13),radius=5,fill=INK)
+        d.rounded_rectangle((965,y+23,1031,y+30),radius=3,fill="#A2B0A3")
+    for x in range(920,1120,21):
+        d.line([(x,486),(x+11,486)],fill="#C2CFC0",width=3)
+    d.rounded_rectangle((920,513,1009,530),radius=6,fill=GREEN)
+
+
+def lab_premium_art(im):
+    d = ImageDraw.Draw(im)
+    field = "#232E24"
+    d.rectangle((864,0,1280,720),fill=field)
+    # A membership pass, not a payment card or a mock invoice.
+    d.line([(864,140),(1280,140)],fill="#58604C",width=2)
+    d.line([(864,583),(1280,583)],fill="#58604C",width=2)
+    d.rounded_rectangle((919,183,1237,557),radius=24,fill="#101A16")
+    d.rounded_rectangle((904,168,1222,542),radius=24,fill=GOLD)
+    d.rounded_rectangle((918,182,1208,528),radius=15,outline="#BA9C67",width=3)
+    for x in range(938,1190,22):
+        d.line([(x,453),(x+12,453)],fill="#86744C",width=4)
+    d.ellipse((889,438,919,468),fill=field)
+    d.ellipse((1207,438,1237,468),fill=field)
+    icon = glyph("premium","#293329",244)
+    im.paste(icon,(941,188),icon)
+    d.rounded_rectangle((1013,489,1113,501),radius=6,fill="#806E49")
+
+
+def lab_safety_art(im):
+    d = ImageDraw.Draw(im)
+    d.rectangle((864,0,1280,720),fill="#D2E0E2")
+    # A clear action checklist; particular rows carry no real result or score.
+    d.rounded_rectangle((912,183,1211,575),radius=28,fill="#AEC4C8")
+    d.rounded_rectangle((900,171,1199,563),radius=28,fill="#315460")
+    d.rounded_rectangle((916,192,1183,546),radius=15,fill="#FAFCF9")
+    d.rounded_rectangle((988,159,1111,218),radius=13,fill="#315460")
+    d.rounded_rectangle((1023,176,1076,188),radius=6,fill="#ADC7C7")
+    for i,y in enumerate((253,347,441)):
+        d.rounded_rectangle((943,y,998,y+55),radius=8,outline="#3F7964",width=5)
+        if i < 2:
+            d.line([(954,y+26),(969,y+41),(988,y+14)],fill="#285E4E",width=8,joint="curve")
+        d.rounded_rectangle((1020,y+7,1155,y+18),radius=5,fill="#315460")
+        d.rounded_rectangle((1020,y+29,1113,y+38),radius=4,fill="#8FA7AA")
+
+
+def lab_verdict_art(im, name):
+    bg, panel, accent, _ = VERDICT_COLORS[name]
+    d = ImageDraw.Draw(im)
+    d.rectangle((864,0,1280,720),fill=panel)
+    g = Glyph(376)
+    if name == "safe":
+        # A neutral inspection lens, not a shield or certification check mark.
+        g.circle(106,106,76,accent,12)
+        g.line([(160,160),(220,220)],accent,18)
+        g.line([(78,106),(134,106)],accent,10)
+    elif name == "warning":
+        g.poly([(128,30),(239,226),(17,226)],accent)
+        g.line([(128,94),(128,150)],bg,15)
+        g.circle(128,184,9,bg)
+    else:
+        g.poly([(81,22),(175,22),(234,81),(234,175),(175,234),(81,234),(22,175),(22,81)],accent)
+        g.line([(91,91),(165,165)],bg,16)
+        g.line([(165,91),(91,165)],bg,16)
+    icon = g.finish()
+    im.paste(icon,(884,172),icon)
+
+
+def lab_link_art(im):
+    d = ImageDraw.Draw(im)
+    d.rectangle((864,0,1280,720),fill="#CDE1D4")
+    # Abstract address field: no live address, destination preview or scan result.
+    d.rounded_rectangle((894,243,1250,486),radius=24,fill="#A0BAA7")
+    d.rounded_rectangle((886,231,1242,474),radius=24,fill="#1D3329")
+    for x in (918,946,974):
+        d.ellipse((x,255,x+12,267),fill="#91AF9D")
+    d.line([(914,291),(1214,291)],fill="#4B6A59",width=3)
+    d.rounded_rectangle((914,316,1214,433),radius=18,fill="#E9F3E9")
+    icon = glyph("link",GREEN,102)
+    im.paste(icon,(922,323),icon)
+    d.rounded_rectangle((1038,350,1182,363),radius=6,fill="#345D4E")
+    d.rounded_rectangle((1038,379,1149,390),radius=5,fill="#96ADA0")
+
+
+def lab_scam_art(im):
+    d = ImageDraw.Draw(im)
+    d.rectangle((864,0,1280,720),fill="#D0DED6")
+    # Abstract message bubbles, deliberately without sender names or actual text.
+    d.rounded_rectangle((898,203,1164,395),radius=24,fill="#386051")
+    d.polygon([(922,382),(922,433),(978,390)],fill="#386051")
+    for y,end in ((249,1128),(284,1073),(319,1101)):
+        d.rounded_rectangle((932,y,end,y+13),radius=6,fill="#BCD8C6")
+    d.rounded_rectangle((970,337,1244,529),radius=24,fill="#A4BDAF")
+    d.polygon([(1168,519),(1217,565),(1217,505)],fill="#A4BDAF")
+    d.rounded_rectangle((960,326,1234,518),radius=24,fill="#FAFCF4")
+    d.polygon([(1158,506),(1207,554),(1207,495)],fill="#FAFCF4")
+    for y,end in ((372,1196),(407,1140),(442,1176)):
+        d.rounded_rectangle((994,y,end,y+13),radius=6,fill="#386051")
+
+
+def lab_settings_art(im):
+    d = ImageDraw.Draw(im)
+    d.rectangle((864,0,1280,720),fill="#D2E2D8")
+    # Three oversized physical controls, with no claimed current preferences.
+    for y,x in ((244,980),(360,1156),(476,1037)):
+        d.rounded_rectangle((918,y-8,1226,y+8),radius=8,fill="#547B68")
+        d.ellipse((x-34,y-34,x+34,y+34),fill="#244336")
+        d.ellipse((x-21,y-21,x+21,y+21),fill=LAB_ACCENT)
+
+
+def lab_privacy_art(im):
+    d = ImageDraw.Draw(im)
+    d.rectangle((864,0,1280,720),fill="#C7D9CD")
+    # A closed records folder without a lock, seal or encryption claim.
+    d.rounded_rectangle((906,238,1250,520),radius=24,fill="#A0BAA9")
+    d.rounded_rectangle((891,226,1235,505),radius=24,fill="#335A48")
+    d.rounded_rectangle((908,186,1055,260),radius=17,fill="#335A48")
+    d.rounded_rectangle((891,273,1235,505),radius=24,fill="#90BDA1")
+    d.rounded_rectangle((923,315,1203,323),radius=4,fill="#66947D")
+    d.rounded_rectangle((923,369,1067,438),radius=10,fill="#FAFCF4")
+    d.rounded_rectangle((939,389,1046,397),radius=4,fill="#335A48")
+    d.rounded_rectangle((939,409,1003,416),radius=3,fill="#8FA89A")
+
+
+def lab_guide_art(im):
+    d = ImageDraw.Draw(im)
+    d.rectangle((864,0,1280,720),fill="#CFDCDE")
+    # Open printed guide, distinguished from the safety action checklist.
+    cover = [(891,220),(981,220),(1037,234),(1065,251),(1093,234),
+             (1149,220),(1239,220),(1239,510),(1149,510),(1093,524),
+             (1065,541),(1037,524),(981,510),(891,510)]
+    d.polygon([(x+7,y+9) for x,y in cover],fill="#A6BBC0")
+    d.polygon(cover,fill="#315460")
+    left = [(904,198),(986,198),(1032,212),(1065,231),(1065,520),
+            (1032,501),(986,487),(904,487)]
+    right = [(1065,231),(1098,212),(1144,198),(1226,198),(1226,487),
+             (1144,487),(1098,501),(1065,520)]
+    d.polygon(left,fill="#FAFCF4")
+    d.polygon(right,fill="#F2F6F0")
+    d.line([(1065,232),(1065,518)],fill="#9EAFAE",width=3)
+    d.polygon([(1155,198),(1184,198),(1184,275),(1169,263),(1155,275)],fill="#76A58B")
+    for y,end in ((274,1034),(312,1015),(350,1034),(388,999)):
+        d.rounded_rectangle((924,y,end,y+10),radius=5,fill="#315460")
+    for y,end in ((317,1204),(355,1191),(393,1204)):
+        d.rounded_rectangle((1095,y,end,y+10),radius=5,fill="#315460")
+
+
+def lab_about_art(im):
+    d = ImageDraw.Draw(im)
+    d.rectangle((864,0,1280,720),fill="#D8E5DC")
+    # A quiet, open information symbol instead of a badge or fake project ID.
+    d.ellipse((924,212,1220,508),fill="#335A48")
+    d.ellipse((1053,269,1091,307),fill="#F0F6E9")
+    d.rounded_rectangle((1054,334,1090,423),radius=6,fill="#F0F6E9")
+    d.rounded_rectangle((1038,419,1106,433),radius=7,fill="#F0F6E9")
+
+
+def lab_connect_art(im):
+    d = ImageDraw.Draw(im)
+    d.rectangle((864,0,1280,720),fill="#CCDCD1")
+    # One message and an abstract alert symbol, not a live conversation/result.
+    d.rounded_rectangle((897,224,1215,440),radius=27,fill="#335A48")
+    d.polygon([(922,426),(922,486),(985,436)],fill="#335A48")
+    for y,end in ((274,1176),(310,1106),(346,1150)):
+        d.rounded_rectangle((937,y,end,y+13),radius=6,fill="#C2DDCE")
+    d.ellipse((1111,357,1251,497),fill="#E9CB92",outline="#FAFCF4",width=8)
+    d.rounded_rectangle((1172,385,1190,435),radius=9,fill="#745019")
+    d.ellipse((1172,447,1190,465),fill="#745019")
+
+
+def lab_lang_art(im):
+    d = ImageDraw.Draw(im)
+    d.rectangle((864,0,1280,720),fill="#D2E2D9")
+    icon = glyph("lang",GREEN,376)
+    im.paste(icon,(884,172),icon)
+
+
+def lab_referral_art(im):
+    d = ImageDraw.Draw(im)
+    d.rectangle((864,0,1280,720),fill="#23372C")
+    # Two people in the open field; no reward amount or referral claim is implied.
+    icon = glyph("campaign_referral",LAB_ACCENT,390)
+    im.paste(icon,(875,165),icon)
+
+
+def lab_news_art(im):
+    d = ImageDraw.Draw(im)
+    d.rectangle((864,0,1280,720),fill="#D4E1D9")
+    # Abstract newsletter with a masthead and columns, no invented headlines.
+    d.rounded_rectangle((909,182,1236,541),radius=15,fill="#9EBBAA")
+    d.rounded_rectangle((895,166,1222,525),radius=15,fill="#FAFCF4")
+    d.rounded_rectangle((922,198,1195,222),radius=7,fill="#285448")
+    d.line([(922,244),(1195,244)],fill="#B7CBBE",width=3)
+    d.rounded_rectangle((922,266,1058,384),radius=9,fill="#CEE3D5")
+    d.polygon([(928,376),(957,334),(986,361),(1023,315),(1052,376)],fill="#7FA58E")
+    for y,end in ((271,1191),(300,1174),(329,1192),(358,1158)):
+        d.rounded_rectangle((1080,y,end,y+10),radius=5,fill="#335A48")
+    for y in (414,443,472):
+        d.rounded_rectangle((922,y,1048,y+10),radius=5,fill="#335A48")
+        d.rounded_rectangle((1080,y,1195,y+10),radius=5,fill="#335A48")
+
+
+def lab_daily_art(im):
+    d = ImageDraw.Draw(im)
+    d.rectangle((864,0,1280,720),fill="#D0DFE2")
+    # A date-neutral calendar illustration; no real date or completed task shown.
+    d.rounded_rectangle((919,180,1231,549),radius=24,fill="#A7BBC1")
+    d.rounded_rectangle((906,166,1218,535),radius=24,fill="#FAFCF4")
+    d.rounded_rectangle((906,166,1218,259),radius=24,fill="#315460")
+    d.rectangle((906,235,1218,259),fill="#315460")
+    for x in (972,1152):
+        d.rounded_rectangle((x-11,149,x+11,220),radius=11,fill="#91B0B3")
+    cx,cy,r = 1062,394,53
+    d.ellipse((cx-r,cy-r,cx+r,cy+r),fill="#7FA68C")
+    for i in range(8):
+        angle = math.pi*i/4
+        p1 = (round(cx+math.cos(angle)*73),round(cy+math.sin(angle)*73))
+        p2 = (round(cx+math.cos(angle)*99),round(cy+math.sin(angle)*99))
+        d.line([p1,p2],fill="#315460",width=9)
+
+
+def lab_banner(lang, name):
+    dark = name in ("menu", "premium", "campaign_referral")
+    accent = GOLD if name == "premium" else LAB_ACCENT
+    bg = (LAB_DARK if dark else "#DDE9D8" if name == "history"
+          else "#E7EDF0" if name in ("safety", "guide", "campaign_daily")
+          else "#E5EDEA" if name in ("scam", "connect") else "#E5EDE5" if name == "privacy" else PAPER)
+    title_color = WHITE if dark else INK
+    description_color = "#D2DED1" if dark else "#3B515A" if name == "safety" else "#3A4B40"
+    rule = ("#41584A" if dark else "#ACBDA9" if name == "history"
+            else "#A9BCC2" if name in ("safety", "guide", "campaign_daily")
+            else "#ACBDB3" if name in ("scam", "privacy", "connect") else RULE)
+    if name in VERDICT_COLORS:
+        bg, _, title_color, rule = VERDICT_COLORS[name]
+        description_color = INK
+    im = Image.new("RGB",(1280,720),bg)
+    if name in VERDICT_COLORS:
+        lab_verdict_art(im,name)
+    else:
+        {"menu": lab_menu_art, "file": lab_file_art, "history": lab_history_art,
+         "premium": lab_premium_art, "safety": lab_safety_art,
+         "link": lab_link_art, "scam": lab_scam_art, "settings": lab_settings_art,
+         "privacy": lab_privacy_art, "guide": lab_guide_art, "about": lab_about_art,
+         "connect": lab_connect_art, "lang": lab_lang_art, "campaign_daily": lab_daily_art,
+         "campaign_news": lab_news_art, "campaign_referral": lab_referral_art}[name](im)
+    d = ImageDraw.Draw(im)
+    left = 64
+    d.rounded_rectangle((left,40,left+62,102),radius=15,fill=accent if dark else INK)
+    icon = glyph("menu",INK if dark else LAB_ACCENT,49)
+    im.paste(icon,(left+7,46),icon)
+    d.text((left+80,71),BRAND,font=font(46,True),fill=title_color,anchor="lm")
+    d.line([(left,132),(780,132)],fill=rule,width=2)
+
+    title, sub, footer = COPY[lang][name]
+    lines = title.splitlines()
+    tf = fit(d,lines,744,100,min_size=76)
+    for i,line in enumerate(lines):
+        tc = accent if dark and i==1 else title_color
+        d.text((left,175+i*114),line,font=tf,fill=tc,anchor="lt")
+    sub_font = font(42,name == "safe")
+    for i,line in enumerate(wrap(d,sub,sub_font,732)):
+        d.text((left,439+i*54),line,font=sub_font,fill=description_color,anchor="lt")
+    d.line([(left,608),(780,608)],fill=rule,width=2)
+    footer = footer.replace("  /  ","  ·  ")
+    f = fit(d,[footer],724,36,min_size=30)
+    footer_color = accent if dark else title_color if name in VERDICT_COLORS else INK
+    d.text((left,655),footer,font=f,fill=footer_color,anchor="lm")
+    return im
+
+
+def save_banner(path, lang, name):
+    im = banner(lang,name)
+    if name not in LAB_SCREENS:
+        im.save(path,quality=90,subsampling=0,optimize=True)
+        return
+    # Keep crisp letter edges (4:4:4 chroma) at a compact Telegram size.
+    for quality in (94,92,90,88,86):
+        encoded = BytesIO()
+        im.save(encoded,format="JPEG",quality=quality,subsampling=0,optimize=True)
+        if encoded.tell() <= 100_000:
+            path.write_bytes(encoded.getvalue())
+            return
+    raise ValueError(f"{path} exceeds the 100 KB cover budget")
+
+
 def banner(lang, name):
+    if name in LAB_SCREENS:
+        return lab_banner(lang,name)
     bg, accent, title_color = THEMES.get(name, (PAPER, INK, INK))
     dark = name in {"menu", "premium", "campaign_referral"}
     d_color = "#D7E2D6" if dark else MUTED
@@ -491,14 +836,20 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--output", type=Path, default=OUT)
     p.add_argument("--skip-stickers",action="store_true",help="Only generate localized photos and avatar")
+    p.add_argument("--screens",nargs="+",choices=SCREENS,
+                   help="Generate only these localized covers; leave avatar and stickers unchanged")
     args = p.parse_args()
     out = args.output
     print("Fonts:", *font_paths())
     assert all(tuple(items) == SCREENS for items in COPY.values())
+    selected = tuple(dict.fromkeys(args.screens)) if args.screens else SCREENS
     for lang in COPY:
         (out/lang).mkdir(parents=True,exist_ok=True)
-        for name in SCREENS:
-            banner(lang,name).save(out/lang/f"{name}.jpg",quality=90,subsampling=0,optimize=True)
+        for name in selected:
+            save_banner(out/lang/f"{name}.jpg",lang,name)
+    if args.screens:
+        print(f"Rendered {len(COPY)*len(selected)} banners to {out}")
+        return
     avatar().save(out/"avatar.jpg",quality=94,subsampling=0,optimize=True)
     if not args.skip_stickers:
         (out/"stickers").mkdir(parents=True,exist_ok=True)

@@ -789,6 +789,9 @@ async def check_file(bot, message, vt_key: str = "", *, inspect_content: bool = 
                     data = buf.getvalue()
                     if len(data) > MAX_DOWNLOAD or (advertised_size is not None and size and len(data) != size):
                         raise ValueError("File size differs from limit or metadata")
+                    # The Bot API's optional advertised size may be absent.
+                    # A completed bounded read is an exact observed size.
+                    result.size = len(data)
                     result.sha256 = hashlib.sha256(data).hexdigest()
                     result.downloaded = True
                     if inspect_content:

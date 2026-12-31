@@ -44,17 +44,67 @@ TEMPLATES = {
     "privacy": ("settings", ("Контролируй свои данные", "Посмотри настройки приватности AntiScam и управляй историей собственных проверок."), ("Stay in control of your data", "Review AntiScam privacy settings and manage your own check history."), ("Контролюй свої дані", "Переглянь налаштування приватності AntiScam та керуй історією власних перевірок."), ("Controla tus datos", "Revisa la privacidad de AntiScam y administra tu propio historial.")),
     "news": ("campaign_news", ("AntiScam: что нового", "Загляни в обновлённое меню, выбери проверку или открой центр безопасности. Мы продолжаем улучшать бота."), ("AntiScam: what's new", "Explore the updated menu, choose a check or open the Safety Center. We're continuing to improve the bot."), ("AntiScam: що нового", "Зазирни в оновлене меню, обери перевірку чи відкрий центр безпеки. Ми продовжуємо вдосконалювати бота."), ("AntiScam: novedades", "Explora el menú actualizado, elige una comprobación o abre el centro de seguridad. Seguimos mejorando el bot.")),
     "support": ("about", ("Есть вопрос или идея?", "Открой поддержку прямо в AntiScam. Расскажи, что не получается или чего не хватает."), ("A question or idea?", "Open support directly in AntiScam. Tell us what isn't working or what you'd like to see."), ("Є запитання чи ідея?", "Відкрий підтримку в AntiScam. Розкажи, що не працює чи чого бракує."), ("¿Una pregunta o una idea?", "Abre el soporte en AntiScam. Cuéntanos qué no funciona o qué te gustaría ver.")),
+    "activity": ("history",
+        ("Что в твоей истории?", "Открой «Моя активность» за 7 или 30 дней. Сводка учитывает только сохранённые записи; старые или удалённые проверки могут в неё не попасть."),
+        ("A look at your activity", "View your activity for 7 or 30 days. It only counts saved check records; older or deleted entries may be missing."),
+        ("Що у твоїй історії?", "Переглянь свою активність за 7 або 30 днів. Підсумок охоплює лише збережені записи; старі або видалені перевірки можуть до нього не потрапити."),
+        ("Consulta tu actividad", "Consulta tu actividad de 7 o 30 días. Solo se cuentan los registros guardados; pueden faltar los antiguos o los eliminados.")),
+    "counts_report": ("history",
+        ("Поделись итогами без деталей", "Нужна общая статистика? Открой сводку «Без имён». В ней только количество результатов, без имён файлов, адресов, дат и ID аккаунта."),
+        ("Share totals, not details", "Need to share your totals? Open the “Counts only” summary. It contains only result counts, without file names, addresses, dates or account ID."),
+        ("Поділися підсумком без деталей", "Потрібна загальна статистика? Відкрий підсумок «Без назв». У ньому лише кількість результатів, без назв файлів, адрес, дат та ідентифікатора акаунта."),
+        ("Comparte totales, no detalles", "¿Necesitas compartir cifras? Abre el resumen «Solo totales». Contiene únicamente cantidades, sin nombres de archivo, direcciones, fechas ni ID de cuenta.")),
+    "support_thread": ("about",
+        ("Продолжи своё обращение", "Если вопрос уже открыт в поддержке AntiScam, добавь уточнение в этом обращении. Не указывай пароли, коды входа или полные данные карты."),
+        ("Continue your support request", "If you already have an open request with AntiScam support, add any clarification to that request. Never include passwords, login codes or full card details."),
+        ("Продовж своє звернення", "Якщо питання вже відкрите в підтримці AntiScam, додай уточнення до цього звернення. Не вказуй паролі, коди входу або повні дані картки."),
+        ("Continúa tu solicitud de ayuda", "Si ya tienes una solicitud abierta en el soporte de AntiScam, añade las aclaraciones en esa misma solicitud. No incluyas contraseñas, códigos de acceso ni datos completos de tarjetas.")),
+    "checkup": ("safety",
+        ("Шесть шагов защиты Telegram", "Пройди чек-лист: проверь двухэтапную защиту, активные сеансы и другие настройки. Бот не читает твои настройки; отметки нужны для самостоятельной проверки."),
+        ("Six steps to secure Telegram", "Use the checklist to review two-step verification, active sessions and other settings. The bot does not read your settings; the checklist is for your own review."),
+        ("Шість кроків захисту Telegram", "Пройди чекліст: перевір двоетапний захист, активні сеанси та інші налаштування. Бот не читає твої налаштування; позначки потрібні для самостійної перевірки."),
+        ("Seis pasos para proteger Telegram", "Revisa la verificación en dos pasos, las sesiones activas y otros ajustes con la lista de comprobación. El bot no lee tus ajustes; la lista sirve para revisarlos por tu cuenta.")),
+    "practice": ("safety",
+        ("Попрактикуйся без риска", "Пять вымышленных ситуаций: выбери, как лучше поступить, и узнай причину верного ответа. Практика доступна в разделе помощи."),
+        ("Practise with fictional scenarios", "Five fictional situations: choose what you would do and learn why an answer is better. Safety practice is also available in Help."),
+        ("Потренуйся без ризику", "П’ять вигаданих ситуацій: обери, як краще вчинити, і дізнайся, чому відповідь правильна. Практика доступна в розділі допомоги."),
+        ("Practica con situaciones ficticias", "Cinco situaciones ficticias: elige qué harías y descubre por qué una respuesta es mejor. La práctica de seguridad también está disponible en Ayuda.")),
+    "languages": ("lang",
+        ("AntiScam на твоём языке", "Русский, английский, украинский и испанский доступны в боте и Mini App. Измени язык в настройках аккаунта."),
+        ("AntiScam in your language", "Russian, English, Ukrainian and Spanish are available in the bot and Mini App. Change your language in account settings."),
+        ("AntiScam твоєю мовою", "Російська, англійська, українська та іспанська доступні в боті й Mini App. Зміни мову в налаштуваннях акаунта."),
+        ("AntiScam en tu idioma", "Ruso, inglés, ucraniano y español están disponibles en el bot y la Mini App. Cambia el idioma en los ajustes de tu cuenta.")),
+    "navigation": ("menu",
+        ("Найди нужный инструмент быстрее", "Открой главное меню: проверки, защита, аккаунт, помощь и настройки сгруппированы по задачам. Не нужно искать все функции в одном списке."),
+        ("Find the right tool faster", "Open the main menu: checks, protection, account, help and settings are grouped by task. No need to search one long list of tools."),
+        ("Швидше знаходь потрібний інструмент", "Відкрий головне меню: перевірки, захист, акаунт, допомога й налаштування згруповані за завданнями. Не потрібно шукати всі функції в одному списку."),
+        ("Encuentra antes la herramienta adecuada", "Abre el menú principal: comprobaciones, protección, cuenta, ayuda y ajustes están agrupados por tareas. No hace falta buscar en una sola lista de herramientas.")),
+    "zip_catalog": ("file",
+        ("Посмотри состав ZIP до анализа", "В Mini App выбери ZIP и «Посмотреть состав ZIP». Предпросмотр читает оглавление на твоём устройстве. Это только метаданные, а не проверка содержимого или гарантия безопасности."),
+        ("Preview the ZIP directory", "In the Mini App, select a ZIP and choose “View ZIP contents”. The preview reads the directory on your device. It is metadata only, not a content scan or a guarantee of safety."),
+        ("Переглянь склад ZIP перед аналізом", "У Mini App обери ZIP і «Переглянути склад ZIP». Попередній перегляд читає каталог ZIP на твоєму пристрої. Це лише метадані, а не перевірка вмісту чи гарантія безпеки."),
+        ("Revisa el contenido declarado del ZIP", "En la Mini App, selecciona un ZIP y elige «Ver contenido ZIP». La vista previa lee el directorio en tu dispositivo. Solo muestra metadatos: no analiza el contenido ni garantiza su seguridad.")),
+    "verdict": ("guide",
+        ("Что значит результат проверки?", "«Явных угроз не выявлено» не значит «точно безопасно». Открой объяснение вердиктов: отсутствие сигналов не подтверждает безопасность, а «Нет данных» означает, что сведений недостаточно."),
+        ("What does a result mean?", "“No obvious threats” does not mean “definitely safe”. Review the result guide: an absence of warning signs does not establish safety, and “No data” means there is not enough information."),
+        ("Що означає результат перевірки?", "«Явних загроз не виявлено» не означає «точно безпечно». Відкрий пояснення результатів: відсутність ознак не підтверджує безпеку, а «Немає даних» означає брак відомостей."),
+        ("¿Qué significa un resultado?", "«No se detectaron amenazas evidentes» no significa «totalmente seguro». Consulta la guía de resultados: la falta de señales no prueba que sea seguro, y «Sin datos» significa que falta información.")),
 }
 CATEGORIES = {
-    "checks": ("Проверки", ("daily", "links", "files", "qr", "scam")),
-    "safety": ("Безопасность", ("chat", "codes", "account", "guide", "quiz", "privacy")),
+    "checks": ("Проверки", ("daily", "links", "files", "qr", "scam", "zip_catalog")),
+    "safety": ("Безопасность", ("chat", "codes", "account", "checkup")),
+    "learning": ("Обучение", ("guide", "quiz", "practice", "verdict")),
+    "history": ("История и приватность", ("privacy", "activity", "counts_report")),
     "plans": ("Premium и приглашения", ("premium", "referral", "free")),
-    "news": ("Новости и поддержка", ("news", "support")),
+    "news": ("Новости и поддержка", ("news", "navigation", "languages", "support", "support_thread")),
 }
 CTA = {"daily":"screen:link", "links":"screen:link", "files":"screen:file", "qr":"screen:qr",
        "chat":"screen:connect", "codes":"screen:safety", "scam":"screen:scam", "account":"screen:safety",
        "premium":"premium", "referral":"invite", "free":"screen:menu", "guide":"screen:guide",
-       "quiz":"quiz:0:0", "privacy":"screen:privacy", "news":"menu_new", "support":"support:home"}
+       "quiz":"quiz:0:0", "privacy":"screen:privacy", "news":"menu_new", "support":"support:home",
+       "activity":"history:activity:7", "counts_report":"history:summary", "support_thread":"support:mine:0",
+       "checkup":"safety:checkup:telegram:0", "practice":"practice:start", "languages":"screen:lang",
+       "navigation":"menu_new", "zip_catalog":"screen:file", "verdict":"screen:report_key"}
 LANGS = {"ru": 1, "en": 2, "uk": 3, "es": 4}
 LABELS = {
     "ru": ("Открыть AntiScam", "Отключить новости", "Новости AntiScam", "Получать советы и новости?", "Подписаться", "Вы подписаны на новости.", "Новости выключены.", "Назад"),
@@ -265,12 +315,50 @@ async def run_delivery(bot, owner, run_id, planned, sender):
             logger.info("Campaign summary could not be delivered")
 
 
+def _reusable_photo_id(message):
+    # Telegram's returned PhotoSize references, not local or guessed identifiers.
+    # Prefer the largest available variant so reusing a photo retains its quality.
+    sizes = getattr(message, "photo", None)
+    if not isinstance(sizes, (tuple, list)):
+        return None
+    best, largest = None, -1
+    for photo in sizes:
+        file_id = getattr(photo, "file_id", None)
+        if (type(file_id) is not str or not 0 < len(file_id) <= 512
+                or not file_id.isprintable() or any(ch.isspace() for ch in file_id)):
+            continue
+        width, height = getattr(photo, "width", 0), getattr(photo, "height", 0)
+        area = width * height if type(width) is int and type(height) is int and width > 0 and height > 0 else 0
+        if area >= largest:
+            best, largest = file_id, area
+    return best
+
+
 async def _deliver(bot: Bot, owner_id: int, key: str, planned: tuple[int, ...], run_id: int):
+    # At most the four locale assets for this template and this specific run.
+    # Nothing is persisted or shared across campaigns.
+    photo_ids: dict[str, str] = {}
+
     async def sender(uid, lang):
         t = LABELS[lang]
         picture, caption = render(key,lang)
         markup = _kb([(t[0],CTA[key])],[(t[1],"campaigns:off")])
-        await bot.send_photo(uid, FSInputFile(picture), caption=caption, reply_markup=markup)
+        cached = photo_ids.get(lang)
+        try:
+            sent = await bot.send_photo(uid, cached if cached else FSInputFile(picture),
+                                        caption=caption, reply_markup=markup)
+        except TelegramBadRequest:
+            # Drop a cached reference on a definitive rejection. Leave classification
+            # and retries entirely to run_delivery; never resend here.
+            if cached:
+                photo_ids.pop(lang, None)
+            raise
+        file_id = _reusable_photo_id(sent)
+        if file_id is not None and lang in LANGS:
+            photo_ids[lang] = file_id
+        else:
+            photo_ids.pop(lang, None)
+
     await run_delivery(bot, owner_id, run_id, planned, sender)
 
 

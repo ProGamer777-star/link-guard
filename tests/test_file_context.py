@@ -20,6 +20,33 @@ class ContextCache(unittest.TestCase):
         t[0]=file_context.TTL+1
         self.assertIsNone(c.get(ALICE,token))
 
+class ReportCoverage(unittest.TestCase):
+    def test_scope_and_explicit_partial_reasons_are_localized_and_bounded(self):
+        import archive_scan
+        result=checker.FileResult(name="fixture.zip",size=12,ext=".zip",mime="application/zip")
+        self.assertEqual(file_context.describe(result,"ru")["scope"],"metadata")
+        result.sha256="a"*64
+        self.assertEqual(file_context.describe(result,"ru")["scope"],"hash_metadata")
+        scan=archive_scan.Inspection(files=3,entries=5,archives=2,reviewed=[("first.txt",3)])
+        scan.issue("archive_encrypted")
+        scan.finding_count=2
+        scan.findings=[("double_ext","private-name.txt.exe")]
+        result.inspection=scan
+        for lang in ("ru","en","uk","es"):
+            data=file_context.describe(result,lang)
+            self.assertEqual(data["scope"],"content_partial")
+            inspection=data["inspection"]
+            self.assertFalse(inspection["complete"])
+            self.assertEqual(inspection["issues"][0]["code"],"archive_encrypted")
+            self.assertEqual(inspection["issues"][0]["text"],file_context.TEXTS[lang]["file_flags"]["archive_encrypted"])
+            self.assertEqual(inspection["reviewed_count"],1)
+            self.assertTrue(inspection["reviewed_truncated"])
+            self.assertTrue(inspection["findings_truncated"])
+            self.assertNotIn("private-name",str(inspection["issues"]))
+        result.inspection=archive_scan.Inspection(files=1,reviewed=[("plain.txt",5)])
+        self.assertEqual(file_context.describe(result,"ru")["scope"],"content_complete")
+        self.assertFalse(file_context.describe(result,"ru")["inspection"]["reviewed_truncated"])
+
 class FileHandoff(DispatcherFixture):
     async def test_file_message_contains_opaque_web_app_link(self):
         result=checker.FileResult(name="archive.zip",size=2*1024**3,mime="application/zip",ext=".zip",

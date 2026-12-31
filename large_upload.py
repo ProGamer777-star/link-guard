@@ -40,6 +40,9 @@ class Upload:
     touched:float
     received:int=0
     busy:bool=False
+    receiving:bool=False
+    cancel_requested:bool=False
+    cancel_event:asyncio.Event=field(default_factory=asyncio.Event,repr=False)
     digest:object=field(default_factory=hashlib.sha256)
     last_offset:int=-1
     last_hash:str=''
@@ -78,6 +81,34 @@ class Uploads:
     @property
     def limit(self):
         return max(0,min(self.max_size,self.disk_budget)) if self.enabled else 0
+
+    @property
+    def available_limit(self):
+        """Advertise a lower cap if storage is unavailable or short on free space.
+
+        An active job owns the slot; do not make its temporary disk footprint
+        change the advertised cap for other accounts. Start still checks the
+        actual free space after that slot is released.
+        """
+        if not self.enabled or self.current is not None:
+            return self.limit
+        try:
+            return min(self.limit, max(0, shutil.disk_usage(self.root).free-DISK_RESERVE))
+        except OSError:
+            return 0
+
+    def diagnostics(self):
+        """Owner dashboard snapshot: coarse resource facts only, never job identity or path."""
+        free = None
+        if self.enabled:
+            try:
+                free = shutil.disk_usage(self.root).free
+            except OSError:
+                pass
+        busy = self.current is not None
+        available = self.limit if busy else min(self.limit, max(0, free - DISK_RESERVE)) if free is not None else 0
+        return {"enabled": self.enabled, "busy": busy, "configured_max_bytes": self.max_size,
+                "disk_budget_bytes": self.disk_budget, "available_limit_bytes": available, "disk_free_bytes": free}
 
     def cleanup(self):
         u=self.current

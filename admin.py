@@ -53,12 +53,10 @@ def kb(*rows) -> InlineKeyboardMarkup:
 
 
 BACK = [("⬅️ Админ-панель", "admin")]
-HOME = kb([("📊 Обзор", "admin:stats"), ("💳 Платежи", "admin:payments")],
-          [("📣 Рассылка", "admin:broadcast"), ("🎁 Выдать Premium", "admin:grant")],
-          [("👥 Доступ администраторов", "admin:roles")],
-          [("📋 Шаблоны рассылок", "campaigns:home"), ("📨 Обращения", "support:owner")],
-          [("⭐ Отзывы", "reviews:owner")],
-          [("🏠 Меню", "menu_new")])
+HOME = kb([("Очередь", "admin:inbox"), ("Обзор", "admin:stats"), ("7 дней", "admin:week")],
+          [("Premium и платежи", "admin:section:premium"), ("Рассылки", "admin:section:news")],
+          [("Доступ команды", "admin:roles"), ("Сервис", "admin:service")],
+          [("← В бот", "menu_new")])
 DELEGATE_HOME = kb([("📊 Статистика", "admin:stats"), ("🎁 Выдать Premium", "admin:grant")],
                    [("🏠 Меню", "menu_new")])
 
@@ -86,18 +84,54 @@ async def home(call: CallbackQuery) -> None:
         return
     await call.answer()
     await reset_state(call.message)
-    if billing.enabled():
-        price = " · ".join(f"{months} мес. — {billing.plan_price(months)} ⭐"
-                           for months in billing.TERMS if billing.plan_available(months))
-        price = price or "нет доступных тарифов"
-    else:
-        price = "выключена (PREMIUM_PRICE_STARS не задана)"
     if not await admin_roles.is_admin(actor):
         return
     owner = admin_roles.is_owner(actor)
-    label = "Владелец" if owner else "Администратор"
-    await menu_ui.answer(call.message, f"🛠 <b>Админ-панель</b> · {label}\nРазовые тарифы: {price}",
-                              reply_markup=HOME if owner else DELEGATE_HOME)
+    text = ("<b>Админ-панель AntiScam</b>\n\n"
+            "Открой очередь, чтобы ответить на обращения и проверить отзывы. "
+            "В обзоре и отчёте за неделю собрана статистика бота." if owner else
+            "<b>Админ-панель AntiScam</b> · Администратор\n\n"
+            "Здесь доступны статистика и выдача Premium.")
+    await menu_ui.answer(call.message, text, reply_markup=HOME if owner else DELEGATE_HOME)
+
+
+@router.callback_query(F.data == "admin:inbox")
+async def inbox(call: CallbackQuery) -> None:
+    actor = await _allow(call, owner=True)
+    if actor is None:
+        return
+    await call.answer()
+    await reset_state(call.message)
+    try:
+        snapshot = await admin_overview.inbox(actor)
+    except PermissionError:
+        return
+    await menu_ui.answer(call.message, admin_overview.format_inbox(snapshot), reply_markup=kb(
+        [("Ждут ответа", "support:owner_waiting:0"), ("Все открытые", "support:owner_open:0")],
+        [("Отзывы на модерации", "reviews:modlist:pending:0")],
+        [("Обновить", "admin:inbox"), *BACK]))
+
+
+@router.callback_query(F.data.in_({"admin:section:premium", "admin:section:news"}))
+async def section(call: CallbackQuery) -> None:
+    actor = await _allow(call, owner=True)
+    if actor is None:
+        return
+    await call.answer()
+    await reset_state(call.message)
+    if call.data == "admin:section:premium":
+        prices = [f"{months} мес. · {billing.plan_price(months)} ⭐" for months in billing.TERMS
+                  if billing.plan_available(months)]
+        text = ("<b>Premium и платежи</b>\n\n" +
+                ("Тарифы в Telegram Stars:\n" + "\n".join(prices) if prices else "Сейчас нет доступных тарифов."))
+        rows = [[("Выдать Premium", "admin:grant"), ("Платежи", "admin:payments")]]
+    else:
+        text = ("<b>Рассылки</b>\n\nВыбери готовую рассылку с картинкой "
+                "или напиши свой текст. До подтверждения ничего не отправится.")
+        rows = [[("Шаблоны с картинками", "campaigns:home")],
+                [("Написать рассылку", "admin:broadcast")]]
+    if admin_roles.is_owner(actor):
+        await menu_ui.answer(call.message, text, reply_markup=kb(*rows, BACK))
 
 
 @router.callback_query(F.data == "admin:stats")
@@ -106,12 +140,15 @@ async def stats(call: CallbackQuery) -> None:
     if actor is None:
         return
     await call.answer()
+    await reset_state(call.message)
+    owner_view = admin_roles.is_owner(actor)
     try:
-        if admin_roles.is_owner(actor):
+        if owner_view:
             snapshot = await admin_overview.owner(actor)
             text = admin_overview.format_owner(snapshot)
             markup = kb([("🔄 Обновить обзор", "admin:stats")],
-                        [("📨 Обращения", "support:owner"), ("⭐ Отзывы", "reviews:owner")],
+                        [(f"Обращения · {snapshot.open_support_tickets}", "support:owner"),
+                         (f"На модерации · {snapshot.review_texts_pending}", "reviews:owner")],
                         [("👥 Доступ", "admin:roles"), ("📋 Шаблоны", "campaigns:home")],
                         [("💳 Платежи", "admin:payments")], BACK)
         else:
@@ -120,25 +157,112 @@ async def stats(call: CallbackQuery) -> None:
             markup = kb(BACK)
     except PermissionError:
         return
-    if not await admin_roles.is_admin(actor):
+    if owner_view and not admin_roles.is_owner(actor):
+        return
+    if not owner_view and not await admin_roles.is_admin(actor):
         return
     await menu_ui.answer(call.message, text, reply_markup=markup)
 
 
-@router.callback_query(F.data == "admin:payments")
-async def payments(call: CallbackQuery) -> None:
-    if await _allow(call, owner=True) is None:
+@router.callback_query(F.data == "admin:week")
+async def week(call: CallbackQuery) -> None:
+    actor = await _allow(call, owner=True)
+    if actor is None:
         return
     await call.answer()
-    rows, lines = [], ["💳 <b>Последние платежи</b>", ""]
-    for rowid, user_id, stars, created, refunded in await storage.recent_payments():
-        date = f"{datetime.fromtimestamp(created, timezone.utc):%d.%m %H:%M}"
-        lines.append(f"#{rowid} · <code>{user_id}</code> · {stars} ⭐ · {date}" + (" · возвращён" if refunded else ""))
-        if not refunded:
-            rows.append([(f"↩️ Вернуть #{rowid}", f"admin:refund:{rowid}")])
-    if len(lines) == 2:
-        lines.append("Платежей пока нет.")
-    await menu_ui.answer(call.message, "\n".join(lines), reply_markup=kb(*rows, BACK))
+    await reset_state(call.message)
+    try:
+        snapshot = await admin_overview.last_week(actor)
+    except PermissionError:
+        return
+    await menu_ui.answer(call.message, admin_overview.format_week(snapshot), reply_markup=kb(
+        [("Обновить", "admin:week"), ("Обзор", "admin:stats")], BACK))
+
+
+@router.callback_query(F.data == "admin:service")
+async def service(call: CallbackQuery) -> None:
+    actor = await _allow(call, owner=True)
+    if actor is None:
+        return
+    await call.answer()
+    await reset_state(call.message)
+    try:
+        snapshot = await admin_overview.service(actor)
+    except PermissionError:
+        return
+    await menu_ui.answer(call.message, admin_overview.format_service(snapshot), reply_markup=kb(
+        [("Обновить", "admin:service")], BACK))
+
+
+_PAYMENT_CURSOR = r"(?:f:0|[on]:[1-9][0-9]{0,18})"
+
+
+def _payment_link(mode: str, direction: str = "f", anchor: int = 0) -> str:
+    return f"admin:payments:{mode}:{direction}:{anchor}"
+
+
+@router.callback_query(F.data == "admin:payments")
+@router.callback_query(F.data.regexp(rf"^admin:payments:[acru]:{_PAYMENT_CURSOR}$"))
+async def payments(call: CallbackQuery) -> None:
+    actor = await _allow(call, owner=True)
+    if actor is None:
+        return
+    await call.answer()
+    await reset_state(call.message)
+    mode, direction, anchor = ("a", "f", "0") if call.data == "admin:payments" else call.data.split(":")[2:]
+    anchor = int(anchor)
+    try:
+        page = await admin_overview.payment_history(actor, mode, direction, anchor)
+    except (PermissionError, ValueError):
+        return
+    filters = [(("✓ " if item == mode else "") + label, _payment_link(item))
+               for item, label in admin_overview.PAYMENT_FILTERS.items()]
+    rows = [filters[:2], filters[2:]]
+    if mode != "u":
+        # Keep individual account IDs off the list. Each explicit detail is owner-only.
+        detail_buttons = [(f"#{entry.record_id} · детали",
+                           f"admin:paydetail:{entry.record_id}:{mode}:{direction}:{anchor}")
+                          for entry in page.entries]
+        rows.extend(detail_buttons[index:index+2] for index in range(0, len(detail_buttons), 2))
+    nav = []
+    if page.newer is not None:
+        nav.append(("← Новее", _payment_link(mode, "n", page.newer)))
+    if page.older is not None:
+        nav.append(("Старее →", _payment_link(mode, "o", page.older)))
+    if nav:
+        rows.append(nav)
+    rows.append([("Обновить" if direction == "f" else "В начало", _payment_link(mode))])
+    if admin_roles.is_owner(actor):
+        await menu_ui.answer(call.message, admin_overview.format_payment_history(page),
+                             reply_markup=kb(*rows, BACK))
+
+
+@router.callback_query(F.data.regexp(rf"^admin:paydetail:[1-9][0-9]{{0,18}}:[acr]:{_PAYMENT_CURSOR}$"))
+async def payment_detail(call: CallbackQuery) -> None:
+    actor = await _allow(call, owner=True)
+    if actor is None:
+        return
+    await call.answer()
+    await reset_state(call.message)
+    record, mode, direction, anchor = call.data.split(":")[2:]
+    anchor, record_id = int(anchor), int(record)
+    if anchor >= 2**63:
+        return
+    try:
+        detail = await admin_overview.payment_detail(actor, record_id)
+    except (PermissionError, ValueError):
+        return
+    rows = []
+    if detail is None:
+        text = "Платёж больше не найден. Вернись к истории оплат."
+    else:
+        text = admin_overview.format_payment_detail(detail)
+        if detail.entry.state == "confirmed" and detail.account_id is not None:
+            # Use the original owner-only refund route and its separate confirmation.
+            rows.append([("↩️ Вернуть платёж", f"admin:refund:{record_id}")])
+    rows.append([("← История оплат", _payment_link(mode, direction, anchor))])
+    if admin_roles.is_owner(actor):
+        await menu_ui.answer(call.message, text, reply_markup=kb(*rows, BACK))
 
 
 @router.callback_query(F.data.regexp(r"^admin:refund:[1-9][0-9]{0,18}$"))
@@ -284,40 +408,37 @@ def _parse_role_target(text: str) -> str:
     raise ValueError("Invalid role target")
 
 
+_TEAM_CURSOR = r"(?:f:0|[np]:[1-9][0-9]{0,15})"
+
+
 @router.callback_query(F.data == "admin:roles")
 @router.callback_query(F.data.regexp(r"^admin:roles:page:[1-9][0-9]{0,5}$"))
+@router.callback_query(F.data.regexp(rf"^admin:roles:cursor:{_TEAM_CURSOR}$"))
 async def roles(call: CallbackQuery) -> None:
     actor = await _allow(call, owner=True)
     if actor is None:
         return
     await call.answer()
     await reset_state(call.message)
-    entries = await admin_roles.list_roles(actor)
-    # No finance or personal message data; username is explicitly only a snapshot.
-    page_size = 12
-    page_count = max(1, (len(entries) + page_size - 1) // page_size)
-    page = min(page_count, int(call.data.rsplit(":", 1)[1])) if ":page:" in call.data else 1
-    lines = ["👥 <b>Доступ администраторов</b>", "",
-             f"👑 Владелец: <code>{actor}</code> (неотзывная роль)",
-             f"Делегированные администраторы: <b>{len(entries)}</b>"]
-    for user_id, username, _ in entries[(page - 1) * page_size:page * page_size]:
-        label = f" · @{escape(username)} (при выдаче)" if username else ""
-        lines.append(f"• <code>{user_id}</code>{label}")
-    if not entries:
-        lines.append("Назначенных администраторов пока нет.")
-    lines.extend(["", "Делегированные права: общая статистика и выдача Premium. "
-                         "Финансы, рассылка и управление ролями только у владельца."])
+    legacy = ":page:" in call.data
+    direction, raw_anchor = call.data.split(":")[-2:] if ":cursor:" in call.data else ("f", "0")
+    try:
+        page = await admin_overview.team_page(actor, direction, int(raw_anchor))
+    except (PermissionError, ValueError):
+        return
     rows = [[("➕ Выдать доступ", "admin:roles:grant"), ("➖ Отозвать", "admin:roles:revoke")],
             [("🔎 Проверить роль", "admin:roles:status")]]
-    if page_count > 1:
-        nav = []
-        if page > 1:
-            nav.append(("◀️", f"admin:roles:page:{page - 1}"))
-        if page < page_count:
-            nav.append(("▶️", f"admin:roles:page:{page + 1}"))
+    nav = []
+    if page.previous is not None:
+        nav.append(("← Предыдущие", f"admin:roles:cursor:p:{page.previous}"))
+    if page.following is not None:
+        nav.append(("Следующие →", f"admin:roles:cursor:n:{page.following}"))
+    if nav:
         rows.append(nav)
-        lines.append(f"Страница {page}/{page_count}")
-    await menu_ui.answer(call.message, "\n".join(lines), reply_markup=kb(*rows, BACK))
+    rows.append([("Обновить" if direction == "f" else "В начало", "admin:roles")])
+    if admin_roles.is_owner(actor):
+        await menu_ui.answer(call.message, admin_overview.format_team_page(page, legacy_navigation=legacy),
+                             reply_markup=kb(*rows, BACK))
 
 
 @router.callback_query(F.data.in_({"admin:roles:grant", "admin:roles:revoke", "admin:roles:status"}))

@@ -6,6 +6,7 @@ import secrets
 import time
 from collections import OrderedDict, deque
 from contextlib import suppress
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from functools import partial
 from pathlib import Path
@@ -15,9 +16,9 @@ from aiogram import Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ChatAction, ChatType, ParseMode
 from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
-from aiogram.filters import Command, CommandStart
+from aiogram.filters import Command, CommandObject, CommandStart
 from aiogram.types import (
-    BotCommand, BufferedInputFile, BusinessConnection, CallbackQuery, ErrorEvent, FSInputFile,
+    BotCommand, BotCommandScopeAllPrivateChats, BufferedInputFile, BusinessConnection, CallbackQuery, CopyTextButton, ErrorEvent, FSInputFile,
     InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto,
     LabeledPrice, MenuButtonWebApp, Message, PreCheckoutQuery, Update, WebAppInfo,
 )
@@ -39,6 +40,7 @@ import reviews
 import support_tickets
 import billing
 import payment_store
+import purchase_receipts
 from premium_texts import COPY as PREMIUM_TEXTS
 import storage
 import safety_center
@@ -82,6 +84,7 @@ dp.include_router(campaigns.router)
 dp.include_router(support_tickets.router)
 dp.include_router(reviews.router)
 dp.include_router(history_export.router)
+dp.include_router(purchase_receipts.router)
 dp.include_router(consent.router)
 # Catch unrecognised callbacks only after every feature router had an opportunity.
 callback_fallback = Router()
@@ -101,6 +104,23 @@ miniapp_url: str | None = None  # set only after HTTP listener starts
 recent = OrderedDict()  # bounded per-user times of recent private checks
 report_cache: dict = {}            # nonce -> (owner_id, expiration, CheckResult)
 premium_notices = OrderedDict()  # bounded per-owner notice timestamps
+# Learning state contains only a score/step and opaque screen token; never saved or billed.
+PRACTICE_TTL = 15 * 60
+PRACTICE_MAX = 4096
+PRACTICE_CORRECT = (1, 0, 2, 0, 1)
+
+
+@dataclass(frozen=True)
+class PracticeRun:
+    token: str
+    expires: float
+    question: int = 0
+    score: int = 0
+    choice: int | None = None
+    message_id: int = 0
+
+
+practice_runs: OrderedDict[int, PracticeRun] = OrderedDict()
 
 
 def guess_lang(user) -> str:
@@ -160,16 +180,26 @@ def configured_miniapp_url() -> str | None:
     return raw.rstrip("/") + "/"
 
 
-MINI_APP_LABELS = {"ru": "🌐 Открыть веб-приложение", "en": "🌐 Open web app",
-                   "uk": "🌐 Відкрити вебзастосунок", "es": "🌐 Abrir aplicación web"}
+MINI_APP_LABELS = {"ru": "В Mini App", "en": "Open Mini App",
+                   "uk": "У Mini App", "es": "Abrir Mini App"}
 
 
-def keyboard(*rows) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(inline_keyboard=[
+def keyboard(*rows, primary: str | None = None, danger: str | None = None) -> InlineKeyboardMarkup:
+    markup = InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text=text, url=data) if data.startswith("https://")
          else InlineKeyboardButton(text=text, callback_data=data) for text, data in row]
         for row in rows
     ])
+    # Color is supplemental; callback and label still communicate the action on older clients.
+    for row in markup.inline_keyboard:
+        for button in row:
+            if button.callback_data is None:
+                continue
+            if button.callback_data == danger:
+                button.style = "danger"
+            elif button.callback_data == primary:
+                button.style = "primary"
+    return markup
 
 
 def back_kb(lang: str) -> InlineKeyboardMarkup:
@@ -177,7 +207,8 @@ def back_kb(lang: str) -> InlineKeyboardMarkup:
 
 
 def screen(name: str, lang: str, mode: str = "chat", admin_button: bool = False,
-           upsell: bool = False, status_text: str = "", referral_text: str = "") -> tuple:
+           upsell: bool = False, status_text: str = "", referral_text: str = "",
+           premium_management: bool = False, unlimited_access: bool = False) -> tuple:
     """(картинка, подпись, кнопки) для экрана."""
     t, c = TEXTS[lang], safety_center.COPY[lang]
     if name == "menu":
@@ -187,16 +218,31 @@ def screen(name: str, lang: str, mode: str = "chat", admin_button: bool = False,
         if admin_button:
             rows.append([(t["btn_admin"], "admin")])
         caption = "\n\n".join(part for part in (t["menu"], status_text, referral_text, t["credits_footer"]) if part)
-        markup = keyboard(*rows)
+        markup = keyboard(*rows, primary="screen:checks")
         if miniapp_url:
-            markup.inline_keyboard.insert(0, [InlineKeyboardButton(
-                text=MINI_APP_LABELS[lang], web_app=WebAppInfo(url=miniapp_url))])
+            markup.inline_keyboard[0].append(InlineKeyboardButton(
+                text=MINI_APP_LABELS[lang], web_app=WebAppInfo(url=miniapp_url)))
         return "menu", caption, markup
     if name in safety_center.SCREEN_NAMES:
-        picture, caption, rows = safety_center.screen(name, lang, offer_premium=name == "account_hub" and billing.enabled())
+        picture, caption, rows = safety_center.screen(
+            name, lang, offer_premium=name == "account_hub" and (billing.enabled() or premium_management))
         if name == "account_hub":
+            account = t["account"]
+            if status_text:
+                caption = account["title"]
             caption = "\n\n".join(part for part in (caption, status_text, referral_text) if part)
-        return picture, caption, keyboard(*rows)
+            button = account["manage" if premium_management else "plans" if unlimited_access else "buy"]
+            rows = [[(button, action) if action == "premium" else (label, action)
+                     for label, action in row] for row in rows]
+        if name == "help":
+            rows.insert(len(rows) - 1, [(t["practice"]["button"], "practice:start")])
+        if name == "privacy":
+            rows.insert(len(rows) - 1, [(purchase_receipts.receipt_button(lang), "receipts:home")])
+        markup = keyboard(*rows)
+        if name == "file" and miniapp_url:
+            markup.inline_keyboard.insert(0, [InlineKeyboardButton(
+                text=t["open_file_tool"], style="primary", web_app=WebAppInfo(url=miniapp_url + "?tool=file"))])
+        return picture, caption, markup
     if name == "credits":
         return "about", f"{t['credits']}\n\n{t['credits_footer']}", keyboard(
             [(t["btn_author"], "https://t.me/wodazu")],
@@ -215,7 +261,8 @@ def screen(name: str, lang: str, mode: str = "chat", admin_button: bool = False,
             [("🇺🇦 Українська", "lang:uk"), ("🇪🇸 Español", "lang:es")],
             safety_center.navigation(lang, "settings"))
     if name == "guide":
-        rows = [[(title, f"guide:{i}")] for i, (title, _) in enumerate(t["guides"])]
+        rows = [[(c["btn_telegram_checkup"], "safety:checkup:telegram:0")]]
+        rows += [[(title, f"guide:{i}")] for i, (title, _) in enumerate(t["guides"])]
         return "guide", t["guide"], keyboard(*rows, safety_center.navigation(lang, "protection"))
     picture = "link" if name == "qr" else "guide" if name == "help" else name
     parent = "helpdesk" if name == "help" else "checks"
@@ -225,7 +272,7 @@ def screen(name: str, lang: str, mode: str = "chat", admin_button: bool = False,
 async def show(message: Message, lang: str, picture: str, caption: str, markup) -> None:
     """Меняет текущее сообщение; если нельзя — присылает новое."""
     path = f"{lang}/{picture}.jpg"
-    if menu_ui.preserve_source(message):
+    if menu_ui.preserve_source(message) or menu_ui.is_older_screen(message):
         sent = await send_picture(message.answer_photo, lang, picture, caption, markup)
         await menu_ui.displayed(message, sent)
         return
@@ -248,23 +295,84 @@ async def show(message: Message, lang: str, picture: str, caption: str, markup) 
     await menu_ui.displayed(message, edited)
 
 
+def utc_date(timestamp: float) -> str | None:
+    try:
+        date = datetime.fromtimestamp(timestamp, timezone.utc)
+    except (OverflowError, OSError, TypeError, ValueError):
+        return None
+    return f"{date.day:02d}.{date.month:02d}.{date.year:04d} {date:%H:%M}"
+
+
+def has_premium_term(user_id: int, status: billing.AccountStatus) -> bool:
+    if status.remaining is not None:
+        return False
+    if billing.enabled() and not billing.is_admin(user_id):
+        # In a paid installation only an unexpired term grants a regular user's unlimited access.
+        return status.premium
+    # The installation or owner may be unlimited without an active Premium term.
+    return status.premium_until > time.time()
+
+
+def account_usage_text(user_id: int, lang: str, status: billing.AccountStatus) -> str:
+    copy = TEXTS[lang]["account"]
+    active = has_premium_term(user_id, status)
+    lines = [copy["plan_premium" if active else "plan_free" if status.remaining is not None else "plan_unlimited"]]
+    if active:
+        date = utc_date(status.premium_until)
+        lines.append(copy["expiry"].format(date=date) if date else copy["unavailable_expiry"])
+    elif status.premium_until > 0:
+        date = utc_date(status.premium_until)
+        if date:
+            lines.append(copy["expired"].format(date=date))
+    if status.remaining is None:
+        lines.extend(("", copy["quota_unlimited"].format(used=status.used_today)))
+    else:
+        lines.extend(("", copy["quota"].format(used=status.used_today, remaining=status.remaining,
+                                                limit=status.daily_limit)))
+        date = utc_date(status.reset_at)
+        if date:
+            lines.append(copy["quota_reset"].format(date=date))
+    return "\n".join(lines)
+
+
+def referral_details(lang: str, progress: storage.ReferralProgress) -> str:
+    copy = TEXTS[lang]["account"]
+    lines = [copy["referrals"].format(confirmed=progress.confirmed, progress=progress.progress,
+                                     goal=billing.REFERRAL_GOAL, until_next=progress.until_next,
+                                     months=billing.REFERRAL_MONTHS, earned=progress.earned_months)]
+    if progress.pending_months > 0:
+        lines.append(copy["referrals_pending"].format(pending=progress.pending_months))
+    if progress.historical > 0:
+        lines.append(copy["referrals_legacy"].format(historical=progress.historical))
+    return "\n".join(lines)
+
+
 async def screen_for(user_id: int, name: str, lang: str) -> tuple:
-    status_text = referral_text = ""
     if name in {"menu", "account_hub"}:
         status = await billing.account_status(user_id)
         progress = await storage.referral_progress(user_id)
-        status_text = safety_center.dashboard_status(lang, status)
-        referral_text = safety_center.COPY[lang]["ref_progress"].format(
-            progress=progress.confirmed % billing.REFERRAL_GOAL, goal=billing.REFERRAL_GOAL)
+        if name == "account_hub":
+            management = has_premium_term(user_id, status) or bool(await payment_store.legacy_cancel_candidates(user_id))
+            return screen(name, lang, status_text=account_usage_text(user_id, lang, status),
+                          referral_text=referral_details(lang, progress), premium_management=management,
+                          unlimited_access=status.remaining is None)
+        return screen(name, lang, admin_button=await admin_roles.is_admin(user_id),
+                      status_text=safety_center.dashboard_status(lang, status),
+                      referral_text=safety_center.COPY[lang]["ref_progress"].format(
+                          progress=progress.progress, goal=billing.REFERRAL_GOAL))
+    if name == "history":
+        return await history_screen(user_id, lang)
     if name == "connect":
         return screen(name, lang, await storage.get_alert_mode(user_id), upsell=not await billing.is_premium(user_id))
-    return screen(name, lang, admin_button=name == "menu" and await admin_roles.is_admin(user_id),
-                  status_text=status_text, referral_text=referral_text)
+    return screen(name, lang)
 
 
-async def send_screen(message: Message, name: str, lang: str, user_id: int = 0) -> None:
+async def send_screen(message: Message, name: str, lang: str, user_id: int = 0, *, notice: str = "") -> None:
     # message.chat.id в личке совпадает с id пользователя
-    sent = await send_picture(message.answer_photo, lang, *await screen_for(user_id or message.chat.id, name, lang))
+    picture, caption, markup = await screen_for(user_id or message.chat.id, name, lang)
+    if notice:
+        caption = f"{notice}\n\n{caption}"
+    sent = await send_picture(message.answer_photo, lang, picture, caption, markup)
     await menu_ui.displayed(message, sent)
 
 
@@ -333,9 +441,37 @@ def _support_rights(action: str, user_id: int) -> bool:
     parts = action.split(":")
     if len(parts) < 2 or parts[0] != "support":
         return False
-    if parts[1] in {"home", "new", "mine", "read", "history", "reply_read"}:
-        return True
-    return parts[1] in {"confirm", "cancel"} and support_tickets.has_user_draft(user_id)
+    name = parts[1]
+    args = parts[2:]
+
+    def integer(value: str, *, minimum: int, maximum: int) -> bool:
+        return (0 < len(value) <= len(str(maximum)) and value.isascii() and value.isdigit()
+                and minimum <= int(value) <= maximum)
+
+    def record_id(value: str) -> bool:
+        return integer(value, minimum=1, maximum=2**63 - 1)
+
+    def page(value: str) -> bool:
+        return integer(value, minimum=0, maximum=10000)
+
+    if name in {"home", "new"}:
+        return not args
+    if name == "mine":
+        return len(args) == 1 and page(args[0])
+    if name == "read":
+        return (len(args) == 1 and record_id(args[0])
+                or len(args) == 3 and record_id(args[0]) and args[1] in {"mine", "conversation"} and page(args[2]))
+    if name in {"history", "conversation"}:
+        return len(args) == 2 and record_id(args[0]) and page(args[1])
+    if name in {"followup", "resolve"}:
+        return len(args) == 1 and record_id(args[0])
+    if name in {"reply_read", "followup_read"}:
+        return len(args) in (1, 2) and record_id(args[0]) and (len(args) == 1 or page(args[1]))
+    if name in {"confirm", "cancel"}:
+        return (len(args) == 1 and len(args[0]) == 24 and args[0].isascii()
+                and all(c.isalnum() or c in "-_" for c in args[0])
+                and support_tickets.has_user_draft(user_id))
+    return False
 
 
 def _rights_callback(action: str, user_id: int) -> bool:
@@ -419,7 +555,13 @@ async def require_captcha(handler, event, data):
         return await handler(event, data)
     action = (event.data or "") if callback else ""
     text = (event.text or "") if isinstance(event, Message) else ""
+    # Only the explicit, message-bound erase confirmation can finish an erase.
+    # A new command, message, or different screen abandons the previous request.
+    if not callback or not action.startswith("safety:erase:"):
+        safety_center.sessions.cancel_erase(uid)
     if callback:
+        if not action.startswith("practice:"):
+            practice_runs.pop(uid, None)
         if not action.startswith("support:"):
             support_tickets.cancel_input(uid)
         if not action.startswith("reviews:"):
@@ -434,6 +576,8 @@ async def require_captcha(handler, event, data):
     elif text:
         words = text.split(maxsplit=1)
         command = words[0].split("@",1)[0].lower()
+        if command.startswith("/"):
+            practice_runs.pop(uid, None)
         if command in {"/terms", "/paysupport"}:
             return await handler(event, data)
         kind = consent.legal_command(text)
@@ -494,14 +638,15 @@ def file_is_suspicious(r: FileResult) -> bool:
 
 
 def build_caption(head: list, reasons: list, tail: list) -> str:
-    """Подпись к фото не длиннее 1024 символов: лишние причины отбрасываются."""
+    """Keep complete HTML lines within a Telegram photo caption (UTF-16 units)."""
     lines = list(head)
-    size = len("\n".join(head + tail))
+    size = len("\n".join(head + tail).encode("utf-16-le")) // 2
     for reason in reasons:
-        size += len(reason) + 1
-        if size > 900:
-            break
+        units = len(reason.encode("utf-16-le")) // 2 + 1
+        if size + units > 1024:
+            continue
         lines.append(reason)
+        size += units
     return "\n".join(lines + tail)
 
 
@@ -646,33 +791,115 @@ async def reports(bot: Bot, message: Message, lang: str):
 
 # ---------- кнопки и личные сообщения ----------
 
+async def leave_private_input(message: Message) -> None:
+    uid = message.from_user.id
+    safety_center.sessions.cancel_text(uid)
+    safety_center.sessions.cancel_erase(uid)
+    practice_runs.pop(uid, None)
+    support_tickets.cancel_input(uid)
+    reviews.cancel_input(uid)
+    campaigns.cancel_pending(uid)
+    await admin.reset_state(message)
+
+
 @dp.message(CommandStart())
 async def cmd_start(message: Message, lang: str) -> None:
-    if is_private(message):
-        if safety_center.owns_private(message, message.from_user):
-            safety_center.sessions.cancel_text(message.from_user.id)
-            support_tickets.cancel_input(message.from_user.id)
-            reviews.cancel_input(message.from_user.id)
-            campaigns.cancel_pending(message.from_user.id)
-            await admin.reset_state(message)
-        parts = (message.text or "").split(maxsplit=1)
-        route = parts[1] if len(parts) == 2 else ""
-        direct = {"web_file":"file", "web_qr":"qr", "web_settings":"settings",
-                  "web_protection":"protection", "web_admin":"menu", "web_history":"privacy"}
-        if route in direct:
-            await send_screen(message, direct[route], lang)
+    if not safety_center.owns_private(message, message.from_user):
+        return
+    await leave_private_input(message)
+    parts = (message.text or "").split(maxsplit=1)
+    route = parts[1] if len(parts) == 2 else ""
+    if route == "web_support":
+        await support_tickets._show_home(message, lang)
+        return
+    if route == "web_reviews":
+        await reviews._show_public(message, message.from_user.id, lang)
+        return
+    if route == "web_legal":
+        await consent.prompt(message, message.from_user.id, lang, kind="intro")
+        return
+    if route == "web_receipts":
+        try:
+            page = await purchase_receipts.own_receipts(message.from_user.id)
+        except PermissionError:
+            await message.answer(purchase_receipts._copy(lang)["gated"])
             return
-        if route == "web_support":
-            await support_tickets._show_home(message, lang)
+        await menu_ui.answer(message, purchase_receipts._format(page, lang),
+                             reply_markup=purchase_receipts._markup(page, lang, None))
+        return
+    direct = {"web_file":"file", "web_qr":"qr", "web_settings":"settings",
+              "web_protection":"protection", "web_history":"history"}
+    await send_screen(message, direct.get(route, "menu"), lang)
+
+
+PRIVATE_SHORTCUTS = {"check": "checks", "history": "history", "help": "helpdesk", "cancel": "menu"}
+CHECK_SHORTCUT_TOOLS = {"link": "link", "file": "file", "qr": "qr", "text": "scam"}
+
+
+def own_check_reply(message: Message) -> Message | None:
+    """Only a concrete prior message submitted by the same private-chat actor."""
+    source = message.reply_to_message
+    actor = message.from_user
+    if (not isinstance(source, Message) or not safety_center.owns_private(message, actor)
+            or not safety_center.owns_private(source, actor)
+            or source.chat.id != message.chat.id or source.from_user is None
+            or source.from_user.id != actor.id or source.from_user.is_bot
+            or message.business_connection_id or message.sender_business_bot
+            or source.business_connection_id or source.sender_business_bot or source.sender_chat
+            or not 0 < source.message_id < message.message_id):
+        return None
+    references = ([source.photo[-1]] if source.photo else []) + [
+        media for media in (source.document, source.video, source.audio, source.voice, source.animation) if media is not None]
+    for media in references:
+        file_id = getattr(media, "file_id", None)
+        size = getattr(media, "file_size", None)
+        if (not isinstance(file_id, str) or not file_id or any(c.isspace() for c in file_id)
+                or size is not None and (type(size) is not int or size < 0)):
+            return None
+    try:
+        # Ordinary text still uses the explicit /check text tool, not an implicit recheck.
+        return source if references or message_urls(source) else None
+    except (AttributeError, TypeError, ValueError):
+        return None
+
+
+async def check_own_reply(message: Message, source: Message, bot: Bot, lang: str) -> None:
+    # Same heavy admission, per-user cooldown, atomic reservation and file limits as a fresh input.
+    uid = message.from_user.id
+    with traffic_guard.admit(uid, message.chat.id, kind="heavy") as permit:
+        if not permit.allowed:
+            if permit.notify:
+                await message.answer(TEXTS[lang]["slow"])
             return
-        if route == "web_reviews":
-            await reviews._show_public(message, message.from_user.id, lang)
-            return
-        if route == "web_legal":
-            await consent.prompt(message, message.from_user.id, lang, kind="intro")
-            return
-        await send_sticker(message, "hello")
-        await send_screen(message, "menu", lang)
+        await _process_checks(source.as_(bot), bot, lang, True, allow_text_prompt=False)
+
+
+@dp.message(Command(*PRIVATE_SHORTCUTS, ignore_case=True))
+async def private_shortcut(message: Message, lang: str, command: CommandObject, bot: Bot) -> None:
+    if not safety_center.owns_private(message, message.from_user):
+        return
+    await leave_private_input(message)
+    name = command.command.lower()
+    screen_name = PRIVATE_SHORTCUTS[name]
+    notice = ""
+    if name == "check":
+        selection = (command.args or "").strip().casefold()
+        if not selection and (message.reply_to_message is not None or message.external_reply is not None
+                              or message.reply_to_story is not None):
+            source = own_check_reply(message)
+            if source is not None:
+                await check_own_reply(message, source, bot, lang)
+                return
+            notice = TEXTS[lang]["shortcuts"]["reply_hint"]
+        elif selection in CHECK_SHORTCUT_TOOLS:
+            screen_name = CHECK_SHORTCUT_TOOLS[selection]
+        elif selection:
+            notice = TEXTS[lang]["shortcuts"]["check_hint"]
+    elif name == "cancel":
+        notice = TEXTS[lang]["shortcuts"]["cancelled"]
+    await send_screen(message, screen_name, lang, notice=notice)
+    if screen_name == "scam":
+        safety_center.sessions.arm_text(message.from_user.id)
 
 
 @dp.callback_query(F.data.startswith("screen:"))
@@ -723,9 +950,10 @@ async def on_safety(call: CallbackQuery, lang: str) -> None:
         result = c["erase_cancel"]
     markup = keyboard([(c["btn_privacy"], "screen:privacy"), (t["btn_menu"], "screen:menu")])
     try:
-        await call.message.edit_text(result, reply_markup=markup)
+        edited = await call.message.edit_text(result, reply_markup=markup)
+        await menu_ui.displayed(call.message, edited)
     except TelegramBadRequest:
-        await call.message.answer(result, reply_markup=markup)
+        await menu_ui.answer(call.message, result, reply_markup=markup)
 
 
 @dp.callback_query(F.data == "mode")
@@ -774,37 +1002,57 @@ async def on_guide(call: CallbackQuery, lang: str) -> None:
         [(t["btn_back"], "screen:guide"), (t["btn_menu"], "screen:menu")]))
 
 
-@dp.callback_query(F.data.in_({"history", "history_clear"}))
+@dp.callback_query(F.data.in_({"history", "history_clear", *history_export.ACTIVITY_CALLBACKS}))
 async def on_history(call: CallbackQuery, lang: str) -> None:
-    t, c = TEXTS[lang], safety_center.COPY[lang]
+    c = safety_center.COPY[lang]
     if not safety_center.owns_private(call.message, call.from_user):
         await call.answer(c["private_only"], show_alert=True)
         return
     uid = call.from_user.id
+    if call.data in history_export.ACTIVITY_CALLBACKS and (not isinstance(call.message, Message) or uid >= 2**52):
+        await call.answer(c["private_only"], show_alert=True)
+        return
     safety_center.sessions.cancel_text(uid)
     await call.answer()
+    if call.data in history_export.ACTIVITY_CALLBACKS:
+        await show(call.message, lang, *await history_export.activity_screen(uid, lang, call.data))
+        return
     if call.data == "history_clear":
         token = safety_center.sessions.request_erase(uid)
+        yes_action = f"safety:erase:yes:{token}"
         sent = await call.message.answer(c["erase_prompt"], reply_markup=keyboard(
-            [(c["btn_erase_yes"], f"safety:erase:yes:{token}")],
-            [(c["btn_erase_no"], f"safety:erase:no:{token}")]))
+            [(c["btn_erase_yes"], yes_action)],
+            [(c["btn_erase_no"], f"safety:erase:no:{token}")], danger=yes_action))
         safety_center.sessions.bind_erase(uid, token, sent.message_id)
+        await menu_ui.displayed(call.message, sent)
         return
+    await show(call.message, lang, *await history_screen(uid, lang))
+
+
+async def history_screen(uid: int, lang: str) -> tuple:
+    t, c = TEXTS[lang], safety_center.COPY[lang]
     counts, last = await storage.history(uid)
     lines = [t["history"], ""]
     if last:
         total = max(sum(counts.values()), len(last))
         lines.append(c["history_summary"].format(total=total, shown=len(last)))
-        lines.append("   ".join(f"{icon} {counts.get(v, 0)}" for v, icon in ICONS.items()))
+        by_verdict = dict.fromkeys(ICONS, 0)
+        for verdict, count in counts.items():
+            by_verdict[verdict if verdict in ICONS else "unknown"] += count
+        lines.append("   ".join(f"{icon} {by_verdict[v]}" for v, icon in ICONS.items()))
         lines.append("")
         lines += [f"{ICONS.get(v, '⚪')} <code>{escape(history_export.display_target(target, lang))}</code> · "
                   f"{history_export.display_date(created)}" for target, v, created in last]
     else:
         lines.append(t["history_empty"])
-    rows = [[(c["btn_history_export"], "history:export")]]
+    rows = [[(history_export.activity_button(lang), history_export.ACTIVITY_CALLBACK)]]
     if last:
-        rows.append([(t["btn_clear"], "history_clear")])
-    await show(call.message, lang, "history", "\n".join(lines), keyboard(*rows, [(t["btn_back"], "screen:menu")]))
+        rows.extend([[(history_export.report_button(lang), history_export.REPORT_CALLBACK),
+                      (c["btn_history_export"], "history:export")],
+                     [(t["btn_clear"], "history_clear")]])
+    else:
+        rows.insert(0, [(c["btn_checks"], "screen:checks")])
+    return "history", "\n".join(lines), keyboard(*rows, safety_center.navigation(lang, "privacy"))
 
 
 def quiz_screen(lang: str, number: int, score: int, note: str = "") -> tuple:
@@ -843,6 +1091,87 @@ async def on_answer(call: CallbackQuery, lang: str) -> None:
     right = QUIZ[number][1] == choice
     note = f"{t['quiz_right' if right else 'quiz_wrong']} {t['quiz_why'][number]}"
     await show(call.message, lang, *quiz_screen(lang, number + 1, score + right, note))
+
+
+def practice_screen(lang: str, run: PracticeRun) -> tuple:
+    t = TEXTS[lang]
+    copy = t["practice"]
+    total = len(PRACTICE_CORRECT)
+    n = run.question
+    nav = safety_center.navigation(lang, "help")
+    if n == total:
+        return "guide", copy["finish"].format(score=run.score, total=total), keyboard(
+            [(t["btn_again"], "practice:start")], nav, primary="practice:start")
+    question, answers, reason = copy["items"][n]
+    primary = None
+    if run.choice is None:
+        caption = copy["intro"].format(n=n + 1, total=total, question=question)
+        rows = [[(label, f"practice:answer:{run.token}:{n}:{i}")] for i, label in enumerate(answers)]
+    else:
+        correct = run.choice == PRACTICE_CORRECT[n]
+        caption = copy["feedback"].format(title=copy["right" if correct else "wrong"],
+                                         question=question, reason=reason, score=run.score, n=n + 1)
+        primary = f"practice:next:{run.token}:{n}"
+        rows = [[(copy["finish_button"] if n + 1 == total else copy["next"], primary)]]
+    return "guide", caption, keyboard(*rows, nav, primary=primary)
+
+
+@dp.callback_query(F.data.startswith("practice:"))
+async def on_practice(call: CallbackQuery, lang: str) -> None:
+    if not safety_center.owns_private(call.message, call.from_user):
+        await call.answer(safety_center.COPY[lang]["private_only"], show_alert=True)
+        return
+    uid = call.from_user.id
+    action = call.data
+    now = time.monotonic()
+    run = practice_runs.get(uid)
+    if run and run.expires <= now:
+        practice_runs.pop(uid, None)
+        run = None
+    if action == "practice:start":
+        if run and run.message_id == 0:
+            await call.answer()
+            return
+        updated = PracticeRun(secrets.token_urlsafe(12), now + PRACTICE_TTL)
+    else:
+        # A step must belong to this actor, the current bot screen and the live run.
+        stale = TEXTS[lang]["practice"]["expired"]
+        parts = action.split(":")
+        if (run is None or run.message_id != call.message.message_id
+                or menu_ui.screens.get((call.bot.id, uid)) != run.message_id
+                or len(parts) < 4 or parts[2] != run.token or parts[3] != str(run.question)):
+            await call.answer(stale, show_alert=True)
+            return
+        if len(parts) == 5 and parts[1] == "answer" and run.choice is None and parts[4] in ("0", "1", "2"):
+            choice = int(parts[4])
+            updated = replace(run, choice=choice, score=run.score + (choice == PRACTICE_CORRECT[run.question]))
+        elif len(parts) == 4 and parts[1] == "next" and run.choice is not None:
+            updated = replace(run, question=run.question + 1, choice=None)
+        else:
+            await call.answer(stale, show_alert=True)
+            return
+
+    # Reserve synchronously before Telegram I/O; duplicate concurrent answers cannot add points.
+    pending = replace(updated, message_id=0)
+    practice_runs[uid] = pending
+    practice_runs.move_to_end(uid)
+    while len(practice_runs) > PRACTICE_MAX:
+        practice_runs.popitem(last=False)
+    try:
+        await call.answer()
+        if practice_runs.get(uid) is not pending:
+            return
+        await show(call.message, lang, *practice_screen(lang, pending))
+    except BaseException:
+        if practice_runs.get(uid) is pending:
+            practice_runs.pop(uid, None)
+        raise
+    if practice_runs.get(uid) is pending:
+        message_id = menu_ui.screens.get((call.bot.id, uid))
+        if pending.question == len(PRACTICE_CORRECT) or not message_id:
+            practice_runs.pop(uid, None)
+        else:
+            practice_runs[uid] = replace(pending, message_id=message_id)
 
 
 # ---------- отчёт, Premium и оплата ----------
@@ -926,28 +1255,54 @@ def premium_plan_label(lang: str, months: int) -> str:
     return label if billing.plan_available(months) else f"{label} · {t['unavailable_short']}"
 
 
+def premium_plan_rows(lang: str) -> list:
+    """Pair short purchasable terms; show unavailable terms in their own row."""
+    if not billing.enabled():
+        return []
+    rows, pair = [], []
+    for months in billing.TERMS:
+        price = billing.plan_price(months)
+        available = billing.plan_available(months)
+        button = (premium_plan_label(lang, months),
+                  f"premium_buy:{months}:{price}" if available else "premium_unavailable")
+        if available:
+            pair.append(button)
+            if len(pair) == 2:
+                rows.append(pair)
+                pair = []
+        else:
+            if pair:
+                rows.append(pair)
+                pair = []
+            rows.append([button])
+    if pair:
+        rows.append(pair)
+    return rows
+
+
 async def send_premium(message: Message, user_id: int, lang: str) -> None:
     t, pt = TEXTS[lang], PREMIUM_TEXTS[lang]
-    until = await storage.premium_until(user_id)
+    copy = t["account"]
+    status = await billing.account_status(user_id)
+    active = has_premium_term(user_id, status)
     legacy = await payment_store.legacy_cancel_candidates(user_id)
-    if not billing.enabled() and not legacy:
-        await send_screen(message, "menu", lang, user_id)
-        return
-    if until > time.time():
-        status = t["status_premium"].format(date=f"{datetime.fromtimestamp(until, timezone.utc):%d.%m.%Y}")
-    else:
-        status = t["status_free"].format(used=await storage.used_today(user_id), free=billing.FREE_DAILY)
-    rows = []
-    if billing.enabled():
-        for months in billing.TERMS:
-            price = billing.plan_price(months)
-            data = f"premium_buy:{months}:{price}" if billing.plan_available(months) else "premium_unavailable"
-            rows.append([(premium_plan_label(lang, months), data)])
+    # Existing payment receipts remain reachable when new sales are switched off.
+    rows = premium_plan_rows(lang)
     if legacy:
         rows.append([(pt["cancel"], "cancel_sub")])
-    review_label = {"ru":"Отзывы о Premium", "en":"Premium purchase reviews", "uk":"Відгуки про Premium", "es":"Opiniones de Premium"}[lang]
-    rows += [[(review_label, "reviews:home")], [(t["btn_invite"], "invite")], [(t["btn_terms"], "terms"), (t["btn_back"], "screen:menu")]]
-    caption = t["premium"].format(free=billing.FREE_DAILY, status=status)
+    review_label = safety_center.COPY[lang]["btn_reviews"]
+    rows += [[(purchase_receipts.receipt_button(lang), "receipts:home")],
+             [(review_label, "reviews:home"), (t["btn_invite"], "invite")],
+             [(t["btn_terms"], "terms")], safety_center.navigation(lang, "account_hub")]
+    usage_text = account_usage_text(user_id, lang, status)
+    if active or legacy or not billing.enabled():
+        caption = f"{copy['manage_title']}\n\n{usage_text}"
+        if active and billing.enabled():
+            caption += "\n\n" + copy["extend"]
+    elif status.remaining is None:
+        caption = f"<b>{copy['plans']}</b>\n\n{usage_text}"
+    else:
+        caption = t["premium"].format(free=status.daily_limit, status=usage_text)
     caption += "\n\n" + (pt["note"] if billing.enabled() else pt["free"])
     if legacy:
         caption += "\n\n" + pt["terms_legacy"]
@@ -958,6 +1313,9 @@ async def send_premium(message: Message, user_id: int, lang: str) -> None:
 
 @dp.callback_query(F.data == "premium")
 async def on_premium(call: CallbackQuery, lang: str) -> None:
+    if not safety_center.owns_private(call.message, call.from_user):
+        await call.answer(PREMIUM_TEXTS[lang]["private"], show_alert=True)
+        return
     await call.answer()
     await send_premium(call.message, call.from_user.id, lang)
 
@@ -1008,10 +1366,14 @@ async def on_invite(call: CallbackQuery, lang: str) -> None:
         return
     await call.answer()
     progress = await storage.referral_progress(call.from_user.id)
-    text = TEXTS[lang]["invite"].format(total=progress.total, progress=progress.progress,
-                                        until_next=progress.until_next, goal=billing.REFERRAL_GOAL,
-                                        link=f"https://t.me/{bot_username}?start=ref_{call.from_user.id}")
-    await show(call.message, lang, "premium", text, keyboard([(TEXTS[lang]["btn_back"], "screen:menu")]))
+    copy = TEXTS[lang]["account"]
+    link = f"https://t.me/{bot_username}?start=ref_{call.from_user.id}"
+    text = "\n\n".join((referral_details(lang, progress), copy["invite_note"],
+                         f"{copy['invite_link']}:\n<code>{escape(link)}</code>"))
+    markup = keyboard(safety_center.navigation(lang, "account_hub"))
+    markup.inline_keyboard.insert(0, [InlineKeyboardButton(
+        text=copy["copy_invite"], copy_text=CopyTextButton(text=link))])
+    await show(call.message, lang, "premium", text, markup)
 
 
 async def notify_referrer(bot: Bot, referral) -> None:
@@ -1074,16 +1436,24 @@ async def cmd_terms(message: Message, lang: str) -> None:
 
 @dp.callback_query(F.data.startswith("details:"))
 async def on_details(call: CallbackQuery, lang: str) -> None:
-    await call.answer()
     if not safety_center.owns_private(call.message, call.from_user):
+        await call.answer(safety_center.COPY[lang]["private_only"], show_alert=True)
         return
-    if not await billing.is_premium(call.from_user.id):
-        await send_premium(call.message, call.from_user.id, lang)
-        return
+    await call.answer()
+    uid = call.from_user.id
     raw_key = call.data.split(":", 1)[1]
-    result = get_remembered(int(raw_key), call.from_user.id) if raw_key.isascii() and raw_key.isdigit() and len(raw_key) <= 20 else None
-    text = format_details(result, lang) if result else TEXTS[lang]["details_gone"]
-    await call.message.reply(text, reply_markup=keyboard([(TEXTS[lang]["btn_menu"], "menu_new")]))
+    result = get_remembered(int(raw_key), uid) if raw_key.isascii() and raw_key.isdigit() and len(raw_key) <= 20 else None
+    if result is None:
+        await call.message.reply(TEXTS[lang]["details_gone"],
+                                 reply_markup=result_navigation(uid, lang, None, False, detailed=False))
+        return
+    if not await billing.is_premium(uid):
+        await send_premium(call.message, uid, lang)
+        return
+    text = format_details(result, lang)
+    verdict = verdict_of({flag.level for flag in result.flags})
+    await call.message.reply(text, reply_markup=result_navigation(uid, lang, verdict, url_is_suspicious(result),
+                                                                  result, detailed=False))
 
 
 @dp.pre_checkout_query()
@@ -1205,7 +1575,7 @@ async def on_message(message: Message, bot: Bot, lang: str) -> None:
         if private:
             await send_screen(message, "menu", lang)
         return
-    # Expensive work is admitted before quota debit and sending a progress animation.
+    # Admit expensive work before debiting quota or signalling that the check started.
     with traffic_guard.admit(message.from_user.id, message.chat.id, kind="heavy") as permit:
         if not permit.allowed:
             if private and permit.notify:
@@ -1214,8 +1584,142 @@ async def on_message(message: Message, bot: Bot, lang: str) -> None:
         await _process_checks(message, bot, lang, private)
 
 
-async def _process_checks(message: Message, bot: Bot, lang: str, private: bool) -> None:
-    if safety_center.owns_private(message, message.from_user):
+async def send_quota_notice(message: Message, user_id: int, lang: str) -> None:
+    """A denied reservation never starts a scan, even if access changes before rendering."""
+    t, c = TEXTS[lang], safety_center.COPY[lang]
+    copy = t["account"]
+    status = await billing.account_status(user_id)
+    exhausted = status.remaining is not None and status.remaining == 0
+    offer = exhausted and billing.enabled() and any(billing.plan_available(m) for m in billing.TERMS)
+    rows = []
+    if exhausted:
+        title = copy["limit_title"]
+        note = copy["limit_note" if offer else "limit_note_no_sales"]
+        if offer:
+            rows.append([(copy["buy"], "premium")])
+    else:
+        title = copy["access_changed_title"]
+        note = copy["access_changed"]
+        rows.append([(t["scan_next"]["repeat"], "screen:checks")])
+    rows.append([(c["btn_account"], "screen:account_hub"), (t["btn_menu"], "menu_new")])
+    caption = "\n\n".join((title, account_usage_text(user_id, lang, status), note))
+    primary = "screen:account_hub" if exhausted else "screen:checks"
+    sent = await send_picture(message.answer_photo, lang, "menu", caption, keyboard(*rows, primary=primary))
+    await menu_ui.displayed(message, sent)
+
+
+def result_incomplete(verdict: str | None, result) -> bool:
+    if verdict in {None, "unknown"}:
+        return True
+    if isinstance(result, FileResult):
+        return result.inspection is None or not result.inspection.complete
+    if isinstance(result, CheckResult):
+        return any(f.code in {"check_incomplete", "official_content"} for f in result.flags)
+    return False
+
+
+def observed_file_digest(result: FileResult) -> str | None:
+    digest = result.sha256
+    return digest if isinstance(digest, str) and file_context.SHA256.fullmatch(digest) else None
+
+
+def private_file_observation(lang: str, result: FileResult) -> list[str]:
+    """Describe available scanner output; never compute another hash or contact a provider."""
+    copy = TEXTS[lang]["file_observation"]
+    digest = observed_file_digest(result)
+    scan = result.inspection
+    scope = ("complete" if scan.complete else "partial") if scan is not None else (
+        "hash_metadata" if digest else "metadata")
+    lines = [copy["coverage"].format(scope=copy[scope])]
+    if not digest:
+        lines.append(copy["hash_missing"])
+        return lines
+    lines.append(f"SHA-256: <code>{digest}</code>")
+    stats = result.vt_stats if isinstance(result.vt_stats, dict) else {}
+    counts = [f"{copy[key]}: {value}"
+              for key in ("malicious", "suspicious", "phishing", "harmless", "undetected", "timeout")
+              if type(value := stats.get(key)) is int and 0 <= value <= 100000]
+    lines.append(copy["reputation"].format(counts=" · ".join(counts)) if counts else copy["reputation_unknown"])
+    return lines
+
+
+def private_result_caption(lang: str, verdict: str | None, result, text: str) -> str:
+    """Explain scope and observed facts in private; passive group/business copy stays unchanged."""
+    copy = TEXTS[lang]["scan_next"]
+    blocks = []
+    if isinstance(result, FileResult):
+        blocks.append(private_file_observation(lang, result))
+        if result_incomplete(verdict, result):
+            blocks.append([copy["incomplete_file"]])
+        elif verdict == "safe":
+            blocks.append([copy["safe_scope"]])
+    elif isinstance(result, CheckResult) and result_incomplete(verdict, result):
+        blocks.append([copy["incomplete_link"]])
+    # Preserve the report and every complete HTML line near Telegram's real caption boundary.
+    # A long report never loses a warning or gets truncated to make room for supplementary facts.
+    for block in blocks:
+        added = False
+        for line in block:
+            candidate = text + ("\n" if added else "\n\n") + line
+            if len(candidate.encode("utf-16-le")) // 2 <= 1024:
+                text = candidate
+                added = True
+    return text
+
+
+def result_navigation(user_id: int, lang: str, verdict: str | None, suspicious: bool, result=None,
+                      *, detailed: bool = True) -> InlineKeyboardMarkup:
+    """A read-only follow-up choice, with the original result preserved in chat."""
+    t = TEXTS[lang]
+    copy = t["scan_next"]
+    rows = []
+    secondary = []
+    if suspicious or verdict == "danger":
+        secondary.append((copy["respond"], "screen:safety"))
+    if result_incomplete(verdict, result) or (verdict == "warning" and not suspicious):
+        if isinstance(result, FileResult):
+            secondary.append((copy["explain_file"], "screen:file_report_key"))
+        else:
+            secondary.append((copy["explain_other"], "screen:result_key"))
+    if detailed and isinstance(result, CheckResult) and not result.official:
+        rows.append([(t["btn_details"], f"details:{remember(result, user_id)}")])
+    if secondary:
+        rows.append(secondary)
+    rows.append([(copy["repeat"], "screen:checks"), (t["btn_menu"], "menu_new")])
+    primary = ("screen:safety" if suspicious or verdict == "danger"
+               else secondary[0][1] if secondary and verdict is not None
+               else "screen:checks")
+    markup = keyboard(*rows, primary=primary)
+    if detailed and isinstance(result, FileResult):
+        if miniapp_url:
+            token = file_context.contexts.put(user_id, result)
+            markup.inline_keyboard.insert(0, [InlineKeyboardButton(
+                text=file_context.LABELS[lang][0], web_app=WebAppInfo(url=miniapp_url + "?file=" + token))])
+        elif digest := observed_file_digest(result):
+            markup.inline_keyboard.insert(0, [InlineKeyboardButton(
+                text=t["file_observation"]["copy_hash"], copy_text=CopyTextButton(text=digest))])
+    return markup
+
+
+def private_report_kind(result, target: str, *, qr_image: bool, text_links: bool) -> str | None:
+    """Record provenance only when the private input and actual report establish it."""
+    if isinstance(result, FileResult):
+        return "file"
+    if isinstance(result, CheckResult):
+        if not qr_image:
+            return "link"
+        # reports() merges and deduplicates caption and decoded QR URLs; without
+        # per-URL provenance in the existing result tuple, a mixed source is unknown.
+        return None if text_links else "qr"
+    if result is None and qr_image and target in {"QR", "QR tg://login"}:
+        # These are the scanner's fixed, non-user-content QR report markers.
+        return "qr"
+    return None
+
+
+async def _process_checks(message: Message, bot: Bot, lang: str, private: bool, *,
+                          allow_text_prompt: bool = True) -> None:
+    if allow_text_prompt and safety_center.owns_private(message, message.from_user):
         uid = message.from_user.id
         if safety_center.sessions.text_pending(uid):
             c, t = safety_center.COPY[lang], TEXTS[lang]
@@ -1229,61 +1733,44 @@ async def _process_checks(message: Message, bot: Bot, lang: str, private: bool) 
             # Consume before awaiting quota/storage: concurrent updates cannot reuse this prompt.
             if safety_center.sessions.consume_text(uid):
                 if not await billing.take_check(uid):
-                    await send_picture(message.answer_photo, lang, "premium", t["limit"].format(free=billing.FREE_DAILY),
-                                       keyboard([(t["btn_premium"], "premium")], [(t["btn_menu"], "menu_new")]))
+                    await send_quota_notice(message, uid, lang)
                     return
                 # No target navigation, external lookup, history entry or echo in explicit text mode.
-                answer = safety_center.text_result(lang, scam_signs(text))
-                await message.answer(answer, reply_markup=keyboard(
-                    [(c["btn_repeat"], "screen:scam")],
-                    [(c["btn_safety"], "screen:safety"), (t["btn_menu"], "screen:menu")]))
+                signals = scam_signs(text)
+                answer = safety_center.text_result(lang, signals)
+                rows = [[(c["btn_repeat"], "screen:scam")]]
+                secondary = [(t["scan_next"]["explain_other"], "screen:result_key")]
+                if signals:
+                    secondary.insert(0, (t["scan_next"]["respond"], "screen:safety"))
+                rows.append(secondary)
+                rows.append([(t["scan_next"]["other_tools"], "screen:checks"), (t["btn_menu"], "menu_new")])
+                primary = "screen:safety" if signals else "screen:scam"
+                await message.answer(answer, reply_markup=keyboard(*rows, primary=primary))
                 return
-    progress = None
     if private:
         if too_fast(message.from_user.id):
             await message.answer(TEXTS[lang]["slow"])
             return
         if not await billing.take_check(message.from_user.id):
-            t = TEXTS[lang]
-            await send_picture(message.answer_photo, lang, "premium", t["limit"].format(free=billing.FREE_DAILY),
-                               keyboard([(t["btn_premium"], "premium")], [(t["btn_menu"], "menu_new")]))
+            await send_quota_notice(message, message.from_user.id, lang)
             return
         await bot.send_chat_action(message.chat.id, ChatAction.TYPING)
-        progress = await send_sticker(message, "scan")
-    markup = keyboard([(TEXTS[lang]["btn_menu"], "menu_new")]) if private else None
-    first = True
+    qr_image = private and image_of(message) is not None
+    text_links = bool(message_urls(message)) if qr_image else False
     async for verdict, suspicious, text, target, result in reports(bot, message, lang):
         if not (private or suspicious):  # в группах отвечаем только на подозрительное
             continue
-        if progress:
-            with suppress(TelegramAPIError):
-                await progress.delete()
-            progress = None
-        if verdict is None:
-            await message.answer(text, reply_markup=markup)
-            continue
+        buttons = None
         if private:
-            await storage.add_check(message.from_user.id, target, verdict)
-            if first:
-                if verdict != "unknown":
-                    await send_sticker(message, verdict)
-                first = False
-        buttons = markup
-        if private and isinstance(result, FileResult) and miniapp_url:
-            token = file_context.contexts.put(message.from_user.id, result)
-            buttons = keyboard([(TEXTS[lang]["btn_menu"], "menu_new")])
-            buttons.inline_keyboard.insert(0, [InlineKeyboardButton(
-                text=file_context.LABELS[lang][0], web_app=WebAppInfo(url=miniapp_url + "?file=" + token))])
-        elif private and isinstance(result, CheckResult) and not result.official:
-            t = TEXTS[lang]
-            buttons = keyboard([(t["btn_details"], f"details:{remember(result, message.from_user.id)}")], [(t["btn_menu"], "menu_new")])
-        if verdict == "unknown":
+            if verdict is not None:
+                kind = private_report_kind(result, target, qr_image=qr_image, text_links=text_links)
+                await storage.add_check(message.from_user.id, target, verdict, kind=kind)
+            text = private_result_caption(lang, verdict, result, text)
+            buttons = result_navigation(message.from_user.id, lang, verdict, suspicious, result)
+        if verdict in {None, "unknown"}:
             await message.answer(text, reply_markup=buttons)
         else:
             await send_picture(message.answer_photo, lang, verdict, text, buttons)
-    if progress:
-        with suppress(TelegramAPIError):
-            await progress.delete()
 
 
 # ---------- личные чаты, подключённые через Chat Automation ----------
@@ -1423,16 +1910,11 @@ async def setup_profile(bot: Bot) -> None:
     """Команды, описание и аватарка. Ошибка здесь не должна останавливать бота."""
     for lang, t in TEXTS.items():
         code = None if lang == "en" else lang  # английский — для всех остальных языков
-        labels = {
-            "ru": ("Открыть меню", "Условия Premium", "Поддержка по оплате", "Документы", "Пользовательское соглашение", "Политика конфиденциальности"),
-            "en": ("Open menu", "Premium terms", "Payment support", "Legal documents", "User agreement", "Privacy policy"),
-            "uk": ("Відкрити меню", "Умови Premium", "Підтримка щодо оплати", "Документи", "Угода користувача", "Політика конфіденційності"),
-            "es": ("Abrir menú", "Condiciones Premium", "Soporte de pagos", "Documentos legales", "Acuerdo de usuario", "Política de privacidad"),
-        }[lang]
         try:
-            await bot.set_my_commands([BotCommand(command=cmd, description=label)
-                                       for cmd, label in zip(("start", "terms", "paysupport", "legal", "agreement", "privacy"), labels)],
-                                      language_code=code)
+            await bot.set_my_commands(
+                [BotCommand(command=cmd, description=label) for cmd, label in t["commands"]],
+                scope=BotCommandScopeAllPrivateChats(), language_code=code,
+            )
             await bot.set_my_name(name="AntiScam", language_code=code)
             await bot.set_my_description(t["description"], language_code=code)
             await bot.set_my_short_description(t["short"], language_code=code)
