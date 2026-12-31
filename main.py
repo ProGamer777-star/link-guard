@@ -1371,30 +1371,31 @@ async def on_business_message(message: Message, bot: Bot) -> None:
 
 async def setup_profile(bot: Bot) -> None:
     """Команды, описание и аватарка. Ошибка здесь не должна останавливать бота."""
-    try:
-        for lang, t in TEXTS.items():
-            code = None if lang == "en" else lang  # английский — для всех остальных языков
-            labels = {
-                "ru": ("Открыть меню", "Условия Premium", "Поддержка по оплате", "Документы", "Пользовательское соглашение", "Политика конфиденциальности"),
-                "en": ("Open menu", "Premium terms", "Payment support", "Legal documents", "User agreement", "Privacy policy"),
-                "uk": ("Відкрити меню", "Умови Premium", "Підтримка щодо оплати", "Документи", "Угода користувача", "Політика конфіденційності"),
-                "es": ("Abrir menú", "Condiciones Premium", "Soporte de pagos", "Documentos legales", "Acuerdo de usuario", "Política de privacidad"),
-            }[lang]
+    for lang, t in TEXTS.items():
+        code = None if lang == "en" else lang  # английский — для всех остальных языков
+        labels = {
+            "ru": ("Открыть меню", "Условия Premium", "Поддержка по оплате", "Документы", "Пользовательское соглашение", "Политика конфиденциальности"),
+            "en": ("Open menu", "Premium terms", "Payment support", "Legal documents", "User agreement", "Privacy policy"),
+            "uk": ("Відкрити меню", "Умови Premium", "Підтримка щодо оплати", "Документи", "Угода користувача", "Політика конфіденційності"),
+            "es": ("Abrir menú", "Condiciones Premium", "Soporte de pagos", "Documentos legales", "Acuerdo de usuario", "Política de privacidad"),
+        }[lang]
+        try:
             await bot.set_my_commands([BotCommand(command=cmd, description=label)
                                        for cmd, label in zip(("start", "terms", "paysupport", "legal", "agreement", "privacy"), labels)],
                                       language_code=code)
             await bot.set_my_name(name="AntiScam", language_code=code)
             await bot.set_my_description(t["description"], language_code=code)
             await bot.set_my_short_description(t["short"], language_code=code)
+        except TelegramAPIError as error:
+            logger.warning("Could not update bot profile locale %s (%s)", lang, type(error).__name__)
+    try:
         await branding.ensure_avatar(bot, ASSETS / "avatar.jpg")
-    except TelegramAPIError:
-        logger.exception("Could not update the bot profile")
+    except TelegramAPIError as error:
+        logger.warning("Could not update bot avatar (%s)", type(error).__name__)
 
 
-async def main() -> None:
-    global bot_username
-    if not BOT_TOKEN:
-        raise SystemExit("BOT_TOKEN is not set")
+async def init_database() -> None:
+    """Apply the additive storage migrations in production startup order."""
     await storage.init()
     await payment_store.init()
     await admin_roles.init()
@@ -1403,6 +1404,13 @@ async def main() -> None:
     await branding.init()
     await support_tickets.init()
     await reviews.init()
+
+
+async def main() -> None:
+    global bot_username
+    if not BOT_TOKEN:
+        raise SystemExit("BOT_TOKEN is not set")
+    await init_database()
     bot = Bot(BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
     await bot.delete_webhook()
     me = await bot.get_me()
