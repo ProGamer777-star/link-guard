@@ -6,6 +6,8 @@ visits, scripts, file execution or third-party uploads. The bearer is not stored
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 import hashlib
 import hmac
 import json
@@ -19,6 +21,8 @@ from urllib.parse import parse_qsl, unquote, urlsplit
 
 from aiohttp import web
 from aiogram.types import LabeledPrice
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 import admin_roles
 from abuse_guard import AbuseGuard, LaneLimits, Limit
@@ -47,6 +51,10 @@ FUTURE_SKEW = 30
 _BAD_PERCENT = re.compile(r"%(?![0-9a-fA-F]{2})")
 _KEY = re.compile(r"[a-zA-Z0-9_]{1,48}\Z")
 _HASH = re.compile(r"[a-f0-9]{64}\Z")
+# Official production key: https://core.telegram.org/bots/webapps#validating-data-for-third-party-use
+_TELEGRAM_PUBLIC_KEY = bytes.fromhex("e7bf03a2fa4602af4580703d88dda5bb59f32ed8b02a56c187fe7d34caed242d")
+_SIGNATURE = re.compile(r"[A-Za-z0-9_-]{86}(?:==)?\Z")
+
 _USER_NAME = re.compile(r"[A-Za-z0-9_]{5,32}\Z")
 
 
@@ -73,9 +81,27 @@ def _json(raw):
     return json.loads(raw, object_pairs_hook=_unique_pairs, parse_constant=_no_constant)
 
 
+def _telegram_signature_valid(fields: dict, token: str) -> bool:
+    """Independent Telegram Ed25519 verification, bound to this bot's ID."""
+    bot_id, _, _ = token.partition(":")
+    signature = fields.get("signature", "")
+    if not re.fullmatch(r"[1-9][0-9]{0,15}", bot_id) or not _SIGNATURE.fullmatch(signature):
+        return False
+    try:
+        signature_bytes = base64.b64decode(signature.rstrip("=") + "==", altchars=b"-_", validate=True)
+        if len(signature_bytes) != 64:
+            return False
+        message = bot_id + ":WebAppData\n" + "\n".join(
+            f"{key}={value}" for key, value in sorted(fields.items()) if key != "signature")
+        Ed25519PublicKey.from_public_bytes(_TELEGRAM_PUBLIC_KEY).verify(signature_bytes, message.encode("utf-8"))
+        return True
+    except (InvalidSignature, ValueError, binascii.Error):
+        return False
+
+
 def validate_init_data(init_data: str, token: str, *, now: float | None = None) -> dict:
     """HMAC per https://core.telegram.org/bots/webapps#validating-data-received-via-the-mini-app."""
-    invalid = ApiError(401, "invalid_auth", "Откройте приложение через Telegram.")
+    invalid = ApiError(401, "invalid_auth", "Не удалось прочитать данные входа Telegram (A2).")
     try:
         if (not isinstance(init_data, str) or not 1 <= len(init_data) <= AUTH_LIMIT
                 or not token or _BAD_PERCENT.search(init_data)):
@@ -92,8 +118,8 @@ def validate_init_data(init_data: str, token: str, *, now: float | None = None) 
         check = "\n".join(f"{key}={value}" for key, value in sorted(fields.items()))
         secret = hmac.new(b"WebAppData", token.encode("utf-8"), hashlib.sha256).digest()
         expected = hmac.new(secret, check.encode("utf-8"), hashlib.sha256).hexdigest()
-        if not hmac.compare_digest(received_hash, expected):
-            raise invalid
+        if not hmac.compare_digest(received_hash, expected) and not _telegram_signature_valid(fields, token):
+            raise ApiError(401, "invalid_auth", "Telegram не подтвердил подпись сеанса (A3). Откройте Mini App заново.")
         value = fields.get("auth_date", "")
         if not re.fullmatch(r"[0-9]{1,12}", value):
             raise invalid
@@ -105,11 +131,9 @@ def validate_init_data(init_data: str, token: str, *, now: float | None = None) 
                 or not 0 < user["id"] < 2**52 or user.get("is_bot", False) is not False):
             raise invalid
         name = user.get("first_name", "")
-        if not isinstance(name, str) or not name.strip() or len(name) > 256:
-            raise invalid
-        sanitized = "".join(c for c in name if not unicodedata.category(c).startswith("C"))[:64].strip()
-        if not sanitized:
-            raise invalid
+        # The signed numeric ID identifies the account; a cosmetic empty name is not an auth failure.
+        sanitized = ("".join(c for c in name[:256] if not unicodedata.category(c).startswith("C"))[:64].strip()
+                     if isinstance(name, str) else "") or "Telegram"
         lang = user.get("language_code", "")
         lang = lang.lower().split("-", 1)[0] if isinstance(lang, str) else ""
         return {"id": user["id"], "first_name": sanitized, "lang": lang if lang in TEXTS else "en"}
@@ -178,9 +202,15 @@ class MiniApi:
 
     def _verified_actor(self, request) -> dict:
         headers = request.headers.getall("Authorization", [])
-        if len(headers) != 1 or not headers[0].startswith("tma "):
-            raise ApiError(401, "invalid_auth", "Откройте приложение через Telegram.")
-        return validate_init_data(headers[0][4:], self.token)
+        telegram = request.headers.getall("X-Telegram-Init-Data", [])
+        if (len(headers) > 1 or len(telegram) > 1 or
+                (headers and not headers[0].startswith("tma ")) or
+                (headers and telegram and headers[0][4:] != telegram[0])):
+            raise ApiError(401, "invalid_auth", "Не удалось прочитать данные входа Telegram (A1).")
+        data = telegram[0] if telegram else headers[0][4:] if headers else ""
+        if not data:
+            raise ApiError(401, "invalid_auth", "Данные входа Telegram не получены (A1).")
+        return validate_init_data(data, self.token)
 
     def admit(self, actor, kind="light"):
         permit = self.guard.admit(actor["id"], actor["id"], kind=kind)

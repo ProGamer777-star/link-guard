@@ -24,37 +24,37 @@ NO_PREVIEW = LinkPreviewOptions(is_disabled=True)
 # The agreement is not a subscription to newsletters or authorization to debit.
 COPY = {
     "ru": {
-        "title": "Перед началом", "intro": "Открой обе ссылки ниже. Для работы с ботом нужно принять оба документа. Это не покупка и не подписка на рассылку.",
+        "title": "Перед началом", "intro": "Ниже доступны оба документа. Ознакомься с ними при желании и нажми «Принимаю оба документа», если согласен с условиями. Это не покупка и не подписка на рассылку.",
         "terms": "Пользовательское соглашение", "privacy": "Политика конфиденциальности",
         "accept": "Принимаю оба документа", "decline": "Не принимаю",
-        "review": "Сначала открой все страницы обоих документов.", "lang": "Язык", "back": "Назад",
+        "lang": "Язык", "back": "Назад",
         "expired": "Эта кнопка устарела. Открой /legal.", "saved": "Ты принял оба документа. Можно продолжить.",
         "denied": "Ты не принял условия. Проверки недоступны. Это не удаляет данные и не отменяет подписку.",
         "existing": "Ты уже принял эту редакцию.", "again": "Открыть документы", "go": "Продолжить",
         "version": "Редакция", "support": "Помощь с оплатой без принятия: /paysupport.",
     },
     "en": {
-        "title": "Before you start", "intro": "Open the two documents below. You need to accept both to use the bot. This is not a purchase or a newsletter sign-up.",
+        "title": "Before you start", "intro": "Both documents are available below. You can review them, and select “I accept both documents” if you agree. This is not a purchase or a newsletter sign-up.",
         "terms": "User agreement", "privacy": "Privacy policy", "accept": "I accept both documents", "decline": "I decline",
-        "review": "Open every page of both documents first.", "lang": "Language", "back": "Back",
+        "lang": "Language", "back": "Back",
         "expired": "This button expired. Open /legal.", "saved": "You accepted both documents. You can continue.",
         "denied": "You did not accept the terms. Checks are unavailable. This does not erase data or cancel a subscription.",
         "existing": "You have accepted this version.", "again": "View documents", "go": "Continue",
         "version": "Version", "support": "Payment help without accepting: /paysupport.",
     },
     "uk": {
-        "title": "Перед початком", "intro": "Відкрий обидва документи нижче. Для роботи з ботом потрібно прийняти їх обидва. Це не покупка й не підписка на розсилку.",
+        "title": "Перед початком", "intro": "Обидва документи доступні нижче. Можна ознайомитися з ними й натиснути «Приймаю обидва документи», якщо погоджуєшся. Це не покупка й не підписка на розсилку.",
         "terms": "Угода користувача", "privacy": "Політика конфіденційності", "accept": "Приймаю обидва документи", "decline": "Не приймаю",
-        "review": "Спочатку відкрий усі сторінки обох документів.", "lang": "Мова", "back": "Назад",
+        "lang": "Мова", "back": "Назад",
         "expired": "Ця кнопка застаріла. Відкрий /legal.", "saved": "Ти прийняв обидва документи. Можна продовжувати.",
         "denied": "Ти не прийняв умови. Перевірки недоступні. Це не видаляє дані й не скасовує передплату.",
         "existing": "Ти вже прийняв цю редакцію.", "again": "Відкрити документи", "go": "Продовжити",
         "version": "Редакція", "support": "Допомога з оплатою без прийняття: /paysupport.",
     },
     "es": {
-        "title": "Antes de empezar", "intro": "Abre los dos documentos que aparecen abajo. Debes aceptar ambos para usar el bot. No es una compra ni una suscripción a novedades.",
+        "title": "Antes de empezar", "intro": "Los dos documentos están disponibles abajo. Puedes consultarlos y seleccionar «Acepto ambos documentos» si estás de acuerdo. No es una compra ni una suscripción a novedades.",
         "terms": "Acuerdo de usuario", "privacy": "Política de privacidad", "accept": "Acepto ambos documentos", "decline": "No acepto",
-        "review": "Primero abre todas las páginas de ambos documentos.", "lang": "Idioma", "back": "Volver",
+        "lang": "Idioma", "back": "Volver",
         "expired": "El botón ha caducado. Abre /legal.", "saved": "Has aceptado ambos documentos. Ya puedes continuar.",
         "denied": "No has aceptado las condiciones. No puedes usar las comprobaciones. Esto no borra tus datos ni cancela suscripciones.",
         "existing": "Ya has aceptado esta versión.", "again": "Ver documentos", "go": "Continuar",
@@ -280,9 +280,6 @@ async def _handle_bound(call, m, uid, s, parts):
     c, action, arg = COPY[s.lang], parts[2], parts[3:]
     if not arg and action in ("yes", "no"):
         accepted = action == "yes"
-        if accepted and not all(_seen(s, k) for k in KINDS):
-            await call.answer(c["review"], show_alert=True)
-            return
         if not sessions.consume(uid, m.message_id, s.token):
             await call.answer(c["expired"], show_alert=True)
             return
@@ -305,7 +302,7 @@ async def _handle_bound(call, m, uid, s, parts):
         await call.answer(c["expired"], show_alert=True)
         return
     await call.answer()
-    # Read marks apply only to the material actually shown; failed edits confer no mark.
+    # Optional viewed-page marks apply only to successfully displayed material.
     seen = (set(s.seen) if next_lang == s.lang else set())
     if visit[0] in KINDS:
         seen.add(visit)

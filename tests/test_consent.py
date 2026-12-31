@@ -72,11 +72,10 @@ class ConsentTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await storage.get_user(101), (True, "uk"))
         m, p = await self.start()
         self.assertFalse(await consent.has_accepted(101))
-        call = await self.callback(p + "yes", m)
-        call.answer.assert_awaited_once_with(consent.COPY["en"]["review"], show_alert=True)
         self.assertEqual(await storage._rows("SELECT * FROM legal_decisions"), [])
-        await self.read_both(m, p)
-        await self.callback(p + "yes", m)
+        self.assertEqual(self.s.items[101].seen, set())
+        call = await self.callback(p + "yes", m)
+        call.answer.assert_awaited_once_with()
         self.assertTrue(await consent.has_accepted(101))
         self.assertIn("menu_new", [b.callback_data for row in m.edit_text.await_args.kwargs["reply_markup"].inline_keyboard for b in row])
         self.assertFalse(await consent.has_accepted(202))
@@ -91,7 +90,7 @@ class ConsentTests(unittest.IsolatedAsyncioTestCase):
                          [(1, "uk", 9999999999.0)])
         self.assertNotIn("menu_new", [b.callback_data for row in m.edit_text.await_args.kwargs["reply_markup"].inline_keyboard for b in row])
 
-    async def test_new_document_version_requires_fresh_read_and_choice(self):
+    async def test_new_document_version_requires_fresh_explicit_choice(self):
         await consent.record_decision(101, True)
         m, p = await self.start()
         await self.read_both(m, p)
@@ -140,7 +139,7 @@ class ConsentTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await consent.prompt(msg(-100, kind="group"), 101, "en"), None)
         self.assertEqual(await consent.prompt(msg(uid=102), 101, "en"), None)
 
-    async def test_failed_edit_and_switching_language_cannot_complete_unseen_pages(self):
+    async def test_failed_edit_and_switching_language_preserve_optional_page_marks(self):
         m, p = await self.start("privacy")
         m.edit_text.side_effect = RuntimeError("offline failed edit")
         with self.assertRaises(RuntimeError):
@@ -151,9 +150,7 @@ class ConsentTests(unittest.IsolatedAsyncioTestCase):
         await self.callback(p + "lang:es", m)
         self.assertEqual(self.s.items[101].lang, "es")
         self.assertEqual(self.s.items[101].seen, set())
-        await self.callback(p + "yes", m)
         self.assertFalse(await consent.has_accepted(101))
-        await self.read_both(m, p)
         await self.callback(p + "yes", m)
         self.assertTrue(await consent.has_accepted(101))
 

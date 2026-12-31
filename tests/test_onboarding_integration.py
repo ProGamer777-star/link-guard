@@ -67,9 +67,8 @@ class OnboardingIntegration(DispatcherFixture):
         calls = await self.feed_message(uid, "/legal")
         mid = self.session.mid
         yes = self.action(calls, ":yes")
-        self.assert_one_ack(await self.feed_callback(uid, yes, message_id=mid), only=True)
         self.assertFalse(await consent.has_accepted(uid))
-        await self.review(uid, calls, mid)
+        # Explicit acceptance is available directly on the first screen.
         for u, chat, source in ((uid, GROUP, mid), (BOB, uid, mid), (uid, uid, mid+1)):
             self.assert_one_ack(await self.feed_callback(u, yes, chat_id=chat, message_id=source), only=True)
             self.assertFalse(await consent.has_accepted(uid))
@@ -83,7 +82,6 @@ class OnboardingIntegration(DispatcherFixture):
         uid = TARGET
         calls = await self.feed_message(uid, f"/start ref_{ALICE}")
         mid = self.session.mid
-        calls = await self.review(uid, calls, mid)
         accepted = await self.feed_callback(uid, self.action(calls, ":yes"), message_id=mid)
         self.assertIn("menu_new", set().union(*(actions(m) for m in accepted)))
         self.assertTrue(await consent.has_accepted(uid))

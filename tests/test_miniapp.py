@@ -1,5 +1,6 @@
 """Offline Mini App tests: HMAC, shared SQLite consent, quotas, and HTTP routing."""
 import hashlib
+import base64
 import hmac
 import json
 from pathlib import Path
@@ -10,6 +11,7 @@ from unittest.mock import AsyncMock, patch
 from urllib.parse import urlencode
 
 from aiohttp.test_utils import TestClient, TestServer
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 import admin_roles
 import billing
@@ -44,6 +46,26 @@ class MiniAuthTests(unittest.TestCase):
                     "hash=no&user={}", signed()+"&new=%XY"):
             with self.assertRaises(miniapp.ApiError):
                 miniapp.validate_init_data(bad,TOKEN)
+
+    def test_independent_ed25519_verifies_bot_id_and_freshness(self):
+        private = Ed25519PrivateKey.generate()
+        bot_id = TOKEN.split(":")[0]
+        def wire(uid=ALICE, when=None, signing_bot=bot_id):
+            fields = {"user": json.dumps({"id": uid, "first_name": "Test"}),
+                      "auth_date": str(int(time.time()) if when is None else when), "query_id": "test"}
+            msg = signing_bot + ":WebAppData\n" + "\n".join(f"{k}={v}" for k,v in sorted(fields.items()))
+            fields["signature"] = base64.urlsafe_b64encode(private.sign(msg.encode())).decode().rstrip("=")
+            fields["hash"] = "0"*64  # intentionally incompatible HMAC; Telegram signature is independent
+            return urlencode(fields)
+        with patch.object(miniapp,"_TELEGRAM_PUBLIC_KEY",private.public_key().public_bytes_raw()):
+            self.assertEqual(miniapp.validate_init_data(wire(),TOKEN)["id"],ALICE)
+            for bad in (wire(signing_bot="987654"), wire(when=int(time.time())-7200),
+                        wire().replace("Test","Changed"), wire().replace("query_id=test","query_id=wrong")):
+                with self.assertRaises(miniapp.ApiError):
+                    miniapp.validate_init_data(bad,TOKEN)
+
+    def test_cosmetic_names_do_not_prevent_verified_id_login(self):
+        self.assertEqual(miniapp.validate_init_data(signed(user={"id": ALICE,"first_name":"\u200b"}),TOKEN)["first_name"],"Telegram")
 
     def test_expired_future_and_invalid_signed_users_are_rejected(self):
         now = int(time.time())
@@ -89,6 +111,17 @@ class MiniApiTests(unittest.IsolatedAsyncioTestCase):
         resp=await self.client.post("/api/session")
         self.assertEqual(resp.status,401)
         self.assertEqual((await resp.json())["error"],"invalid_auth")
+
+    async def test_alternate_transport_requires_same_signed_identity(self):
+        for headers in ({"X-Telegram-Init-Data": signed()},
+                        {"Authorization":"tma "+signed(),"X-Telegram-Init-Data":signed()}):
+            resp=await self.client.post("/api/session",headers=headers,json={})
+            self.assertEqual(resp.status,200)
+            self.assertEqual((await resp.json())["user"]["id"],ALICE)
+        for headers in ({"X-Telegram-Init-Data":"not-signed"},
+                        {"Authorization":"tma "+signed(),"X-Telegram-Init-Data":signed(BOB)}):
+            resp=await self.client.post("/api/session",headers=headers,json={})
+            self.assertEqual(resp.status,401)
 
     async def test_public_admission_is_bounded_before_auth_and_does_not_trust_forwarding_headers(self):
         api = miniapp.MiniApi(self.bot,TOKEN,bot_username="AntiScaming22_bot",sb_key="",vt_key="")
