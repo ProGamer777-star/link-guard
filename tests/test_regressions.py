@@ -17,6 +17,7 @@ from aiogram.types import CallbackQuery, Chat, Message, User
 import admin
 import admin_roles
 import billing
+import consent
 import main
 import storage
 from texts import TEXTS
@@ -86,6 +87,8 @@ class IdentityTests(TemporaryDatabaseTest):
         self.assertEqual(await storage.user_id_by_username("other_name"), USER_ID)
 
     async def test_middleware_tracks_private_user_without_real_api_calls(self):
+        await consent.init()
+        await consent.record_decision(USER_ID, True)
         await storage.save_user(USER_ID, "verified", 1)
         event = Message(
             message_id=1,
@@ -198,7 +201,9 @@ class LocalizedScreensTests(unittest.TestCase):
                 _, caption, markup = main.screen("menu", lang)
                 for url in CREDIT_URLS:
                     self.assertIn(f'href="{url}"', caption)
-                self.assertIn("screen:credits", [b.callback_data for b in buttons(markup)])
+                self.assertIn("screen:helpdesk", [b.callback_data for b in buttons(markup)])
+                _, _, helpdesk = main.screen("helpdesk", lang)
+                self.assertIn("screen:credits", [b.callback_data for b in buttons(helpdesk)])
                 _, caption, markup = main.screen("credits", lang)
                 for url in CREDIT_URLS:
                     self.assertIn(url, caption)

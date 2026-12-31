@@ -18,6 +18,7 @@ from aiogram.types import (
 import admin_overview
 import admin_roles
 import billing
+import consent
 import payment_store
 import storage
 
@@ -470,7 +471,7 @@ async def handle_input(message: Message) -> bool:
             return True
         flow["step"] = "broadcast_confirm"
         flow["message_id"] = message.message_id
-        count = len(await storage.all_user_ids())
+        count = len(await _accepted_verified_users())
         await message.answer(f"Отправить это сообщение {count} пользователям?",
                              reply_markup=kb([("✅ Отправить", "admin:send")], BACK))
         return True
@@ -550,9 +551,16 @@ async def handle_input(message: Message) -> bool:
             flow["step"] = step
 
 
+async def _accepted_verified_users():
+    rows = await storage._rows("SELECT u.id FROM users u JOIN legal_decisions ld ON ld.user_id=u.id AND ld.version=? AND ld.accepted=1 WHERE u.verified=1", consent.legal.VERSION)
+    return [row[0] for row in rows]
+
+
 async def _broadcast(bot: Bot, chat_id: int, message_id: int) -> None:
     sent = 0
-    for user_id in await storage.all_user_ids():
+    for user_id in await _accepted_verified_users():
+        if not await consent.has_accepted(user_id):
+            continue
         for _ in range(2):
             try:
                 await bot.copy_message(user_id, chat_id, message_id)

@@ -10,6 +10,7 @@ from aiogram.enums import ChatType
 
 import billing
 import campaigns
+import consent
 import storage
 
 
@@ -23,7 +24,7 @@ class CampaignSafety(unittest.IsolatedAsyncioTestCase):
         self.owner.start(); self.addCleanup(self.owner.stop)
         campaigns.PENDING.clear(); self.addCleanup(campaigns.PENDING.clear)
         campaigns.ACTIVE=False
-        await storage.init(); await campaigns.init()
+        await storage.init(); await consent.init(); await campaigns.init()
 
     def callback(self,data,uid=99,msg_id=10):
         msg=SimpleNamespace(chat=SimpleNamespace(type=ChatType.PRIVATE,id=uid),message_id=msg_id,
@@ -33,6 +34,7 @@ class CampaignSafety(unittest.IsolatedAsyncioTestCase):
     async def verify_and_opt(self,uid):
         await storage.save_user(uid,'verified',1)
         await storage.save_user(uid,'lang','en')
+        await consent.record_decision(uid, True)
         await campaigns.set_news(uid,True)
 
     async def test_empty_audience_cannot_be_confirmed(self):

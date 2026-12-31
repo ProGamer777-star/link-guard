@@ -6,7 +6,7 @@ import os
 import random
 import secrets
 import time
-from collections import defaultdict, deque
+from collections import OrderedDict, deque
 from contextlib import suppress
 from datetime import datetime, timezone
 from functools import partial
@@ -20,7 +20,7 @@ from aiogram.filters import Command, CommandStart
 from aiogram.types import (
     BotCommand, BufferedInputFile, BusinessConnection, CallbackQuery, ErrorEvent, FSInputFile,
     InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto,
-    LabeledPrice, Message, PreCheckoutQuery,
+    LabeledPrice, Message, PreCheckoutQuery, Update,
 )
 from dotenv import load_dotenv
 from PIL import Image, ImageDraw, ImageFont
@@ -29,6 +29,9 @@ load_dotenv()  # до импорта модулей, читающих перем
 
 import admin
 import admin_roles
+from abuse_guard import AbuseGuard
+from captcha_guard import CaptchaGuard
+import consent
 import branding
 import campaigns
 import history_export
@@ -54,9 +57,18 @@ logging.getLogger("httpcore").setLevel(logging.WARNING)
 logger = logging.getLogger(__name__)
 
 ASSETS = Path(__file__).parent / "assets"
-CAPTCHA_ALPHABET = "ACDEFHJKMNPRTUVWXY34679"
-CAPTCHA_TRIES = 3
-CAPTCHA_BLOCK = 60  # секунд
+CAPTCHA_MESSAGES = {
+    "ru": {"stale":"Кнопка устарела. Нажмите /start для новой проверки.", "wait":"Подождите {seconds} сек. и нажмите /start.", "try":"Повторите CAPTCHA.", "required":"Откройте /start, примите документы и пройдите проверку, чтобы включить AntiScam."},
+    "en": {"stale":"This button expired. Open /start for a new check.", "wait":"Wait {seconds}s, then open /start.", "try":"Try the CAPTCHA again.", "required":"Open /start, accept the documents and complete verification to enable AntiScam."},
+    "uk": {"stale":"Кнопка застаріла. Натисніть /start для нової перевірки.", "wait":"Зачекайте {seconds} с, потім натисніть /start.", "try":"Повторіть CAPTCHA.", "required":"Відкрийте /start, прийміть документи й пройдіть перевірку, щоб увімкнути AntiScam."},
+    "es": {"stale":"Este botón caducó. Pulsa /start para una nueva comprobación.", "wait":"Espera {seconds} s y pulsa /start.", "try":"Repite el CAPTCHA.", "required":"Abre /start, acepta los documentos y completa la verificación para activar AntiScam."},
+}
+CAPTCHA_TYPED = {
+    "ru": "Введите 5 символов с картинки обычным сообщением (латинские буквы и цифры). Код действует 2 минуты.",
+    "en": "Type the 5 characters from the image in a message (Latin letters and digits). The code expires in 2 minutes.",
+    "uk": "Введіть 5 символів із картинки повідомленням (латинські літери та цифри). Код діє 2 хвилини.",
+    "es": "Escribe los 5 caracteres de la imagen en un mensaje (letras latinas y números). Caduca en 2 minutos.",
+}
 MAX_IMAGE = MAX_QR_BYTES
 QR_GATE = asyncio.Semaphore(2)
 QR_DOWNLOAD_TIMEOUT = 15
@@ -70,6 +82,7 @@ dp.include_router(campaigns.router)
 dp.include_router(support_tickets.router)
 dp.include_router(reviews.router)
 dp.include_router(history_export.router)
+dp.include_router(consent.router)
 # Catch unrecognised callbacks only after every feature router had an opportunity.
 callback_fallback = Router()
 dp.include_router(callback_fallback)
@@ -78,13 +91,15 @@ dp.include_router(callback_fallback)
 @callback_fallback.callback_query()
 async def unknown_callback(call: CallbackQuery, lang: str) -> None:
     await call.answer(safety_center.COPY[lang]["stale"], show_alert=True)
-captchas: dict = {}     # user_id -> {"code": str, "fails": int, "blocked_until": float}
+captcha_state = CaptchaGuard()
+traffic_guard = AbuseGuard()
+captcha_notices = OrderedDict()
 file_ids: dict = {}     # путь к картинке или стикеру -> file_id в Telegram
-connections: dict = {}  # business_connection_id -> BusinessConnection
+connections = OrderedDict()  # bounded cache: connection_id -> (monotonic deadline, connection)
 bot_username = ""
-recent: dict = defaultdict(deque)  # user_id -> время последних проверок
+recent = OrderedDict()  # bounded per-user times of recent private checks
 report_cache: dict = {}            # nonce -> (owner_id, expiration, CheckResult)
-premium_notices: dict = {}         # владелец чата -> когда напоминали о Premium
+premium_notices = OrderedDict()  # bounded per-owner notice timestamps
 
 
 def guess_lang(user) -> str:
@@ -142,45 +157,41 @@ def screen(name: str, lang: str, mode: str = "chat", admin_button: bool = False,
     """(картинка, подпись, кнопки) для экрана."""
     t, c = TEXTS[lang], safety_center.COPY[lang]
     if name == "menu":
-        plans = [(c["btn_invite"], "invite")]
-        if billing.enabled():
-            plans.insert(0, (t["btn_premium"], "premium"))
-        rows = [[(t["btn_admin"], "admin")]] if admin_button else []
+        rows = [[(c["btn_checks"], "screen:checks")],
+                [(c["btn_protection"], "screen:protection"), (c["btn_account"], "screen:account_hub")],
+                [(c["btn_helpdesk"], "screen:helpdesk"), (c["btn_settings"], "screen:settings")]]
+        if admin_button:
+            rows.append([(t["btn_admin"], "admin")])
         caption = "\n\n".join(part for part in (t["menu"], status_text, referral_text, t["credits_footer"]) if part)
-        return "menu", caption, keyboard(
-            [(t["btn_link"], "screen:link"), (t["btn_file"], "screen:file"), (t["btn_qr"], "screen:qr")],
-            [(c["btn_scam"], "screen:scam")],
-            [(c["btn_safety"], "screen:safety")],
-            [(t["btn_connect"], "screen:connect"), (t["btn_history"], "history")],
-            [(t["btn_guide"], "screen:guide"), (t["btn_quiz"], "quiz:0:0")],
-            plans, [(c["btn_settings"], "screen:settings"), (t["btn_help"], "screen:help"), (c["btn_support"], "support:home")],
-            *rows,
-            [(t["btn_lang"], "screen:lang"), (t["btn_terms"], "terms"), (t["btn_credits"], "screen:credits")])
+        return "menu", caption, keyboard(*rows)
     if name in safety_center.SCREEN_NAMES:
-        picture, caption, rows = safety_center.screen(name, lang)
+        picture, caption, rows = safety_center.screen(name, lang, offer_premium=name == "account_hub" and billing.enabled())
+        if name == "account_hub":
+            caption = "\n\n".join(part for part in (caption, status_text, referral_text) if part)
         return picture, caption, keyboard(*rows)
     if name == "credits":
         return "about", f"{t['credits']}\n\n{t['credits_footer']}", keyboard(
             [(t["btn_author"], "https://t.me/wodazu")],
             [(t["btn_thanks"], "https://t.me/vkshu")],
             [(c["btn_reviews"], "reviews:home")],
-            [(t["btn_back"], "screen:menu")])
+            safety_center.navigation(lang, "helpdesk"))
     if name == "connect":
         note = t["connect_premium"] if upsell else ""
         return "connect", t["connect"].format(bot=bot_username) + note, keyboard(
             [(t["btn_group"], f"https://t.me/{bot_username}?startgroup=true")],
             [(t[f"btn_mode_{mode}"], "mode")],
-            [(t["btn_back"], "screen:menu")])
+            safety_center.navigation(lang, "protection"))
     if name == "lang":
         return "lang", t["choose_lang"], keyboard(
             [("🇷🇺 Русский", "lang:ru"), ("🇬🇧 English", "lang:en")],
             [("🇺🇦 Українська", "lang:uk"), ("🇪🇸 Español", "lang:es")],
-            [(t["btn_back"], "screen:menu")])
+            safety_center.navigation(lang, "settings"))
     if name == "guide":
         rows = [[(title, f"guide:{i}")] for i, (title, _) in enumerate(t["guides"])]
-        return "guide", t["guide"], keyboard(*rows, [(t["btn_back"], "screen:menu")])
+        return "guide", t["guide"], keyboard(*rows, safety_center.navigation(lang, "protection"))
     picture = "link" if name == "qr" else "guide" if name == "help" else name
-    return picture, t[name], back_kb(lang)
+    parent = "helpdesk" if name == "help" else "checks"
+    return picture, t[name], keyboard(safety_center.navigation(lang, parent))
 
 
 async def show(message: Message, lang: str, picture: str, caption: str, markup) -> None:
@@ -204,17 +215,16 @@ async def show(message: Message, lang: str, picture: str, caption: str, markup) 
 
 async def screen_for(user_id: int, name: str, lang: str) -> tuple:
     status_text = referral_text = ""
-    if name == "menu":
+    if name in {"menu", "account_hub"}:
         status = await billing.account_status(user_id)
         progress = await storage.referral_progress(user_id)
         status_text = safety_center.dashboard_status(lang, status)
         referral_text = safety_center.COPY[lang]["ref_progress"].format(
             progress=progress.confirmed % billing.REFERRAL_GOAL, goal=billing.REFERRAL_GOAL)
-        upsell = not status.premium
-    else:
-        upsell = not await billing.is_premium(user_id)
-    return screen(name, lang, await storage.get_alert_mode(user_id), await admin_roles.is_admin(user_id),
-                  upsell, status_text, referral_text)
+    if name == "connect":
+        return screen(name, lang, await storage.get_alert_mode(user_id), upsell=not await billing.is_premium(user_id))
+    return screen(name, lang, admin_button=name == "menu" and await admin_roles.is_admin(user_id),
+                  status_text=status_text, referral_text=referral_text)
 
 
 async def send_screen(message: Message, name: str, lang: str, user_id: int = 0) -> None:
@@ -248,96 +258,199 @@ def captcha_image(code: str) -> bytes:
     return buf.getvalue()
 
 
-async def send_captcha(message: Message, user_id: int, lang: str, note: str = "") -> None:
-    state = captchas.setdefault(user_id, {"code": "", "fails": 0, "blocked_until": 0})
-    if time.time() < state["blocked_until"]:
-        await message.answer(TEXTS[lang]["blocked"])
+async def captcha_feedback(message: Message, user_id: int, text: str, *, force=False) -> None:
+    now = time.monotonic()
+    if not force and now - captcha_notices.get(user_id, -60) < 15:
         return
-    codes = set()
-    while len(codes) < 6:
-        codes.add("".join(secrets.choice(CAPTCHA_ALPHABET) for _ in range(5)))
-    options = list(codes)
-    random.SystemRandom().shuffle(options)
-    state["code"] = secrets.choice(options)
-    caption = TEXTS[lang]["captcha"]
-    await message.answer_photo(
-        BufferedInputFile(captcha_image(state["code"]), "captcha.png"),
-        caption=f"{note}\n\n{caption}" if note else caption,
-        reply_markup=keyboard(*[[(c, f"captcha:{c}") for c in options[i:i + 3]] for i in (0, 3)]))
+    captcha_notices[user_id] = now
+    captcha_notices.move_to_end(user_id)
+    while len(captcha_notices) > 2048:
+        captcha_notices.popitem(last=False)
+    await message.answer(text)
+
+
+async def send_captcha(message: Message, user_id: int, lang: str, note: str = "") -> None:
+    result = captcha_state.issue(user_id)
+    if result.status == "active":
+        await captcha_feedback(message, user_id, CAPTCHA_TYPED[lang])
+        return
+    if result.status != "issued":
+        await captcha_feedback(message, user_id, CAPTCHA_MESSAGES[lang]["wait"].format(seconds=result.retry_after))
+        return
+    challenge = result.challenge
+    caption = CAPTCHA_TYPED[lang]
+    try:
+        png = await asyncio.to_thread(captcha_image, challenge.code)
+        sent = await message.answer_photo(BufferedInputFile(png, "captcha.png"),
+                                          caption=f"{note}\n\n{caption}" if note else caption)
+        captcha_state.bind_message(user_id, challenge.token, sent.message_id)
+    except BaseException:
+        captcha_state.abort(user_id, challenge.token)
+        raise
 
 
 @dp.callback_query(F.data.startswith("captcha:"))
 async def on_captcha(call: CallbackQuery, lang: str) -> None:
-    await call.answer()
-    user_id = call.from_user.id
-    verified, saved_lang = await storage.get_user(user_id)
-    if verified or not safety_center.owns_private(call.message, call.from_user):
+    # The current UI requires typing the full code; old choice buttons cannot verify.
+    await call.answer(CAPTCHA_MESSAGES[lang]["stale"], show_alert=True)
+
+
+async def captcha_text(message: Message, uid: int, lang: str, saved_lang) -> None:
+    text = message.text or ""
+    if text.startswith("/") or not text:
+        await send_captcha(message, uid, lang)
         return
-    state = captchas.get(user_id)
-    with suppress(TelegramBadRequest):
-        await call.message.delete()
-    if state and state["code"] and call.data.split(":", 1)[1] == state["code"]:
-        captchas.pop(user_id)
-        referral = await storage.confirm_user_with_referral(user_id)
-        await notify_referrer(call.bot, referral)
-        await send_sticker(call.message, "hello")
-        await send_screen(call.message, "menu" if saved_lang else "lang", lang)
-        return
-    note = ""
-    if state:
-        state["code"] = ""
-        state["fails"] += 1
-        if state["fails"] >= CAPTCHA_TRIES:
-            state.update(fails=0, blocked_until=time.time() + CAPTCHA_BLOCK)
-        note = TEXTS[lang]["wrong"]
-    await send_captcha(call.message, user_id, lang, note)
+    checked = captcha_state.check_text(uid, text)
+    if checked.status == "passed":
+        referral = await storage.confirm_user_with_referral(uid)
+        await notify_referrer(message.bot, referral)
+        captcha_notices.pop(uid, None)
+        await send_sticker(message, "hello")
+        await send_screen(message, "menu" if saved_lang else "lang", lang)
+    elif checked.status == "wrong":
+        await send_captcha(message, uid, lang, CAPTCHA_MESSAGES[lang]["try"])
+    elif checked.status == "cooldown":
+        await captcha_feedback(message, uid, CAPTCHA_MESSAGES[lang]["wait"].format(seconds=checked.retry_after))
+    elif checked.status == "invalid":
+        await captcha_feedback(message, uid, CAPTCHA_TYPED[lang])
+    else:
+        await send_captcha(message, uid, lang)
+
+
+def _support_rights(action: str, user_id: int) -> bool:
+    parts = action.split(":")
+    if len(parts) < 2 or parts[0] != "support":
+        return False
+    if parts[1] in {"home", "new", "mine", "read", "history", "reply_read"}:
+        return True
+    return parts[1] in {"confirm", "cancel"} and support_tickets.has_user_draft(user_id)
+
+
+def _rights_callback(action: str, user_id: int) -> bool:
+    return (consent.is_legal_action(action) or action in {"terms", "cancel_sub", "campaigns:off"}
+            or _support_rights(action, user_id))
+
+
+@dp.update.outer_middleware()
+async def admission(handler, update: Update, data):
+    if update.pre_checkout_query or (update.message and update.message.successful_payment) or update.business_connection:
+        # Connection revocation must update the cache even when work slots are busy.
+        return await handler(update, data)
+    actual = update.callback_query or update.message or update.business_message or update.business_connection
+    if actual is None:
+        return await handler(update, data)
+    msg = actual.message if isinstance(actual, CallbackQuery) else actual
+    actor = getattr(actual, "from_user", None) or getattr(actual, "user", None)
+    chat = getattr(msg, "chat", None)
+    uid = getattr(actor, "id", None)
+    cid = getattr(chat, "id", None)
+    private = chat and chat.type == ChatType.PRIVATE and cid == uid and actor and not actor.is_bot
+    kind = "heavy" if update.business_message else "light"
+    if private:
+        if isinstance(actual, CallbackQuery):
+            action = actual.data or ""
+            if _rights_callback(action, uid) or (billing.is_admin(uid) and action.startswith(("admin", "support:", "campaigns:", "reviews:"))):
+                kind = "control"
+        elif isinstance(actual, Message):
+            words = (actual.text or "").split(maxsplit=1)
+            cmd = words[0].split("@",1)[0].lower() if words else ""
+            if cmd in {"/terms", "/paysupport", "/legal", "/agreement", "/privacy"} or support_tickets.has_user_draft(uid):
+                kind = "control"
+    with traffic_guard.admit(uid, cid, kind=kind) as permit:
+        if not permit.allowed:
+            if permit.notify and private and isinstance(msg, Message):
+                with suppress(TelegramAPIError):
+                    if isinstance(actual, CallbackQuery):
+                        await actual.answer(TEXTS[guess_lang(actor)]["slow"], show_alert=True)
+                    else:
+                        await msg.answer(TEXTS[guess_lang(actor)]["slow"])
+            return None
+        return await handler(update, data)
 
 
 @dp.message.outer_middleware()
 @dp.callback_query.outer_middleware()
 async def require_captcha(handler, event, data):
-    """Все команды интерфейса приватны. Условия оплаты доступны до проверки CAPTCHA."""
-    message = event.message if isinstance(event, CallbackQuery) else event
+    """Private ordinary actions require the current agreement and verified challenge.
+
+    Payment settlement and support/data-rights contacts stay accessible.
+    Group passive alerts contain no private user history; business owner's consent is separate.
+    """
+    callback = isinstance(event, CallbackQuery)
+    message = event.message if callback else event
     user = event.from_user
     chat = getattr(message, "chat", None)
     private_actor = bool(user and not user.is_bot and chat and chat.type == ChatType.PRIVATE and chat.id == user.id)
-    if isinstance(event, CallbackQuery) and (not private_actor or not isinstance(message, Message)):
+    if callback and (not private_actor or not isinstance(message, Message)):
         await event.answer(safety_center.COPY[guess_lang(user)]["private_only"], show_alert=True)
         return None
-    if private_actor:
-        await storage.record_user_identity(user.id, user.username)
-        if isinstance(event, CallbackQuery):
-            action = event.data or ""
-            # A different screen is a change of intent; abandon unsubmitted drafts only.
-            if not action.startswith("support:"):
-                support_tickets.cancel_input(user.id)
-            if not action.startswith("reviews:"):
-                reviews.cancel_input(user.id)
-            if not action.startswith("campaigns:"):
-                campaigns.cancel_pending(user.id)
-            if not (action == "admin" or action.startswith("admin:")):
-                await admin.reset_state(message)
-            safety_center.sessions.cancel_text(user.id)
-    verified, lang = await storage.get_user(user.id) if user else (False, None)
-    data["lang"] = lang if lang in TEXTS else guess_lang(user)
-    if isinstance(event, Message):
-        if event.successful_payment:  # оплату нельзя терять ни при каких условиях
+    if not private_actor:
+        if isinstance(event, Message) and event.successful_payment:
+            data["lang"] = guess_lang(user)
             return await handler(event, data)
-        text = event.text or ""
-        command = text.split(maxsplit=1)[0].split("@", 1)[0].lower() if text else ""
-        if chat and chat.type == ChatType.PRIVATE and command in ("/terms", "/paysupport"):
+        if chat and chat.type == ChatType.PRIVATE:
+            return None
+        data["lang"] = guess_lang(user)
+        return await handler(event, data)
+    uid = user.id
+    verified, saved_lang = await storage.get_user(uid)
+    lang = saved_lang if saved_lang in TEXTS else guess_lang(user)
+    data["lang"] = lang
+    if isinstance(event, Message) and event.successful_payment:
+        return await handler(event, data)
+    action = (event.data or "") if callback else ""
+    text = (event.text or "") if isinstance(event, Message) else ""
+    if callback:
+        if not action.startswith("support:"):
+            support_tickets.cancel_input(uid)
+        if not action.startswith("reviews:"):
+            reviews.cancel_input(uid)
+        if not action.startswith("campaigns:"):
+            campaigns.cancel_pending(uid)
+        if not (action == "admin" or action.startswith("admin:")):
+            await admin.reset_state(message)
+        safety_center.sessions.cancel_text(uid)
+    elif text:
+        words = text.split(maxsplit=1)
+        command = words[0].split("@",1)[0].lower()
+        if command in {"/terms", "/paysupport"}:
             return await handler(event, data)
-        if user and chat and chat.type == ChatType.PRIVATE and chat.id == user.id and not verified:
-            parts = text.split(maxsplit=1)
-            if len(parts) == 2 and command == "/start" and parts[1].startswith("ref_"):
-                ref = parts[1][4:]
-                if ref.isascii() and ref.isdigit() and 0 < len(ref) <= 16:
-                    await storage.capture_referral(user.id, int(ref))
-    is_answer = isinstance(event, CallbackQuery) and (event.data or "").startswith("captcha:")
-    if user and chat and chat.type == ChatType.PRIVATE and chat.id == user.id and not verified and not is_answer:
-        if isinstance(event, CallbackQuery):
+        kind = consent.legal_command(text)
+        if kind:
+            support_tickets.cancel_input(uid)
+            reviews.cancel_input(uid)
+            campaigns.cancel_pending(uid)
+            safety_center.sessions.cancel_text(uid)
+            await admin.reset_state(message)
+            await consent.prompt(message, uid, lang, kind=kind)
+            return None
+        if not verified and len(words)==2 and command=="/start" and words[1].startswith("ref_"):
+            ref = words[1][4:]
+            if ref.isascii() and ref.isdigit() and 0 < len(ref) <= 16:
+                await storage.capture_referral(uid,int(ref))
+    if callback and _rights_callback(action, uid):
+        return await handler(event, data)
+    accepted = await consent.has_accepted(uid)
+    if not accepted:
+        if isinstance(event, Message) and support_tickets.has_user_draft(uid):
+            if await support_tickets.handle_input(event, lang):
+                return None
+        if callback:
             await event.answer()
-        await send_captcha(message, user.id, data["lang"])
+        await consent.prompt(message, uid, lang)
+        return None
+    await storage.record_user_identity(uid, user.username)
+    if not verified:
+        if isinstance(event, Message) and support_tickets.has_user_draft(uid):
+            if await support_tickets.handle_input(event, lang):
+                return None
+        if callback and action.startswith("captcha:"):
+            return await handler(event, data)
+        if callback:
+            await event.answer()
+            await send_captcha(message, uid, lang)
+        else:
+            await captcha_text(message, uid, lang, saved_lang)
         return None
     return await handler(event, data)
 
@@ -678,12 +791,22 @@ async def on_answer(call: CallbackQuery, lang: str) -> None:
 # ---------- отчёт, Premium и оплата ----------
 
 def too_fast(user_id: int) -> bool:
-    times, now = recent[user_id], time.time()
+    if billing.is_admin(user_id):
+        return False
+    now = time.monotonic()
+    for _ in range(8):
+        if not recent or now - next(iter(recent.values()))[-1] < 60:
+            break
+        recent.popitem(last=False)
+    if user_id not in recent and len(recent) >= 4096:
+        return True
+    times = recent.setdefault(user_id, deque())
     while times and now - times[0] > 60:
         times.popleft()
-    if len(times) >= RATE_LIMIT and not billing.is_admin(user_id):
+    if len(times) >= RATE_LIMIT:
         return True
     times.append(now)
+    recent.move_to_end(user_id)
     return False
 
 
@@ -884,7 +1007,10 @@ async def cmd_terms(message: Message, lang: str) -> None:
         safety_center.sessions.cancel_text(uid)
         await admin.reset_state(message)
         label = {"ru":"Поддержка", "en":"Support", "uk":"Підтримка", "es":"Soporte"}[lang]
-        await message.answer(terms_text(lang), reply_markup=keyboard([(label, "support:home")]))
+        rows = [[(label, "support:home")]]
+        if await payment_store.legacy_cancel_candidates(uid):
+            rows.append([(PREMIUM_TEXTS[lang]["cancel"], "cancel_sub")])
+        await message.answer(terms_text(lang), reply_markup=keyboard(*rows))
     else:
         await message.answer(terms_text(lang))
 
@@ -910,9 +1036,11 @@ async def on_pre_checkout(query: PreCheckoutQuery) -> None:
     lang = lang if lang in PREMIUM_TEXTS else guess_lang(query.from_user)
     ok = False
     if query.currency == "XTR":
+        accepted = await consent.has_accepted(user_id)
         if query.invoice_payload == "premium":
-            ok = await payment_store.approve_legacy(user_id, query.total_amount, billing.legacy_price())
-        elif verified:
+            if (verified and accepted) or await payment_store.legacy_cancel_candidates(user_id):
+                ok = await payment_store.approve_legacy(user_id, query.total_amount, billing.legacy_price())
+        elif verified and accepted:
             quote = await payment_store.invoice(query.invoice_payload, unpaid_only=True)
             if quote and quote[0] == user_id and quote[2] == query.total_amount:
                 months = quote[1]
@@ -1007,12 +1135,31 @@ async def on_error(event: ErrorEvent) -> bool:
 @dp.message()
 async def on_message(message: Message, bot: Bot, lang: str) -> None:
     private = is_private(message)
+    if not message.from_user or message.from_user.is_bot:
+        return
     if private and await admin.handle_input(message):
         return
     if private and await support_tickets.handle_input(message, lang):
         return
     if private and await reviews.handle_input(message, lang):
         return
+    explicit_text = private and safety_center.sessions.text_pending(message.from_user.id)
+    media = (message.photo or message.document or message.video or message.audio
+             or message.voice or message.animation)
+    if not explicit_text and not (media or message_urls(message) or scam_signs(message.text or message.caption)):
+        if private:
+            await send_screen(message, "menu", lang)
+        return
+    # Expensive work is admitted before quota debit and sending a progress animation.
+    with traffic_guard.admit(message.from_user.id, message.chat.id, kind="heavy") as permit:
+        if not permit.allowed:
+            if private and permit.notify:
+                await message.answer(TEXTS[lang]["slow"])
+            return
+        await _process_checks(message, bot, lang, private)
+
+
+async def _process_checks(message: Message, bot: Bot, lang: str, private: bool) -> None:
     if safety_center.owns_private(message, message.from_user):
         uid = message.from_user.id
         if safety_center.sessions.text_pending(uid):
@@ -1036,11 +1183,6 @@ async def on_message(message: Message, bot: Bot, lang: str) -> None:
                     [(c["btn_repeat"], "screen:scam")],
                     [(c["btn_safety"], "screen:safety"), (t["btn_menu"], "screen:menu")]))
                 return
-    media = (message.photo or message.document or message.video or message.audio
-             or message.voice or message.animation)
-    if private and not (media or message_urls(message) or scam_signs(message.text or message.caption)):
-        await send_screen(message, "menu", lang)
-        return
     progress = None
     if private:
         if too_fast(message.from_user.id):
@@ -1082,20 +1224,48 @@ async def on_message(message: Message, bot: Bot, lang: str) -> None:
 
 # ---------- личные чаты, подключённые через Chat Automation ----------
 
+def cache_connection(connection):
+    connections[connection.id] = (time.monotonic() + 300, connection)
+    connections.move_to_end(connection.id)
+    while len(connections) > 512:
+        connections.popitem(last=False)
+
+
 async def get_connection(bot: Bot, connection_id: str):
-    if connection_id not in connections:  # после перезапуска спрашиваем у Telegram
-        connections[connection_id] = await bot.get_business_connection(connection_id)
-    return connections[connection_id]
+    cached = connections.get(connection_id)
+    if cached and cached[0] > time.monotonic():
+        connections.move_to_end(connection_id)
+        return cached[1]
+    connection = await bot.get_business_connection(connection_id)
+    cache_connection(connection)
+    return connection
+
+
+def should_notice(owner: int) -> bool:
+    now = time.monotonic()
+    if now - premium_notices.get(owner, -86401) < 86400:
+        return False
+    premium_notices[owner] = now
+    premium_notices.move_to_end(owner)
+    while len(premium_notices) > 2048:
+        premium_notices.popitem(last=False)
+    return True
 
 
 @dp.business_connection()
 async def on_connection(connection: BusinessConnection, bot: Bot) -> None:
-    connections[connection.id] = connection
+    cache_connection(connection)
     _, lang = await storage.get_user(connection.user.id)
-    lang = lang or guess_lang(connection.user)
+    lang = lang if lang in TEXTS else guess_lang(connection.user)
     key = "connected" if connection.is_enabled else "disconnected"
-    with suppress(TelegramAPIError):
-        await bot.send_message(connection.user_chat_id, TEXTS[lang][key])
+    text = TEXTS[lang][key]
+    if connection.is_enabled and not await consent.has_accepted(connection.user.id):
+        text = CAPTCHA_MESSAGES[lang]["required"]
+    # Apply connection changes above regardless of notification capacity.
+    with traffic_guard.admit(connection.user.id, connection.user_chat_id, kind="control") as permit:
+        if permit.allowed:
+            with suppress(TelegramAPIError):
+                await bot.send_message(connection.user_chat_id, text)
 
 
 async def alert(bot: Bot, message: Message, connection, lang: str, verdict: str, text: str) -> None:
@@ -1117,17 +1287,23 @@ async def alert(bot: Bot, message: Message, connection, lang: str, verdict: str,
 
 @dp.business_message()
 async def on_business_message(message: Message, bot: Bot) -> None:
+    if not getattr(message, "business_connection_id", None):
+        return
     connection = await get_connection(bot, message.business_connection_id)
     owner = connection.user.id
     # проверяем только то, что присылают владельцу
     if (not connection.is_enabled or message.chat.id == bot.id or message.sender_business_bot
             or (message.from_user and message.from_user.id == owner)):
         return
-    _, lang = await storage.get_user(owner)
-    lang = lang or guess_lang(connection.user)
+    verified, lang = await storage.get_user(owner)
+    lang = lang if lang in TEXTS else guess_lang(connection.user)
+    if not verified or not await consent.has_accepted(owner):
+        if should_notice(owner):
+            with suppress(TelegramAPIError):
+                await bot.send_message(connection.user_chat_id, CAPTCHA_MESSAGES[lang]["required"])
+        return
     if not await billing.is_premium(owner):
-        if time.time() - premium_notices.get(owner, 0) > 86400:
-            premium_notices[owner] = time.time()
+        if should_notice(owner):
             with suppress(TelegramAPIError):
                 await bot.send_message(connection.user_chat_id, TEXTS[lang]["chat_needs_premium"],
                                        reply_markup=keyboard([(TEXTS[lang]["btn_premium"], "premium")]))
@@ -1146,13 +1322,13 @@ async def setup_profile(bot: Bot) -> None:
         for lang, t in TEXTS.items():
             code = None if lang == "en" else lang  # английский — для всех остальных языков
             labels = {
-                "ru": ("Открыть меню", "Условия Premium", "Поддержка по оплате"),
-                "en": ("Open menu", "Premium terms", "Payment support"),
-                "uk": ("Відкрити меню", "Умови Premium", "Підтримка щодо оплати"),
-                "es": ("Abrir menú", "Condiciones Premium", "Soporte de pagos"),
+                "ru": ("Открыть меню", "Условия Premium", "Поддержка по оплате", "Документы", "Пользовательское соглашение", "Политика конфиденциальности"),
+                "en": ("Open menu", "Premium terms", "Payment support", "Legal documents", "User agreement", "Privacy policy"),
+                "uk": ("Відкрити меню", "Умови Premium", "Підтримка щодо оплати", "Документи", "Угода користувача", "Політика конфіденційності"),
+                "es": ("Abrir menú", "Condiciones Premium", "Soporte de pagos", "Documentos legales", "Acuerdo de usuario", "Política de privacidad"),
             }[lang]
             await bot.set_my_commands([BotCommand(command=cmd, description=label)
-                                       for cmd, label in zip(("start", "terms", "paysupport"), labels)],
+                                       for cmd, label in zip(("start", "terms", "paysupport", "legal", "agreement", "privacy"), labels)],
                                       language_code=code)
             await bot.set_my_name(name="AntiScam", language_code=code)
             await bot.set_my_description(t["description"], language_code=code)
@@ -1169,6 +1345,7 @@ async def main() -> None:
     await storage.init()
     await payment_store.init()
     await admin_roles.init()
+    await consent.init()
     await campaigns.init()
     await branding.init()
     await support_tickets.init()
@@ -1182,7 +1359,7 @@ async def main() -> None:
     if not me.can_read_all_group_messages:
         logger.warning("Group privacy is on in @BotFather: the bot does not see group messages")
     await setup_profile(bot)
-    await dp.start_polling(bot)
+    await dp.start_polling(bot, tasks_concurrency_limit=64)
 
 
 if __name__ == "__main__":

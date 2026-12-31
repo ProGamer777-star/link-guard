@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock, patch
 from aiogram.enums import ChatType
 
 import billing
+import consent
 import main
 import payment_store
 import storage
@@ -20,6 +21,8 @@ class PaymentTests(TemporaryDatabaseTest):
     async def asyncSetUp(self):
         await super().asyncSetUp()
         await payment_store.init()
+        await consent.init()
+        await consent.record_decision(USER_ID, True)
         p = patch.object(billing, "PRICE", 100)
         p.start()
         self.addCleanup(p.stop)

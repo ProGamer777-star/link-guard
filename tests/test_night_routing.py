@@ -4,7 +4,8 @@ import asyncio
 import json
 import tempfile
 import unittest
-from collections import defaultdict, deque
+from collections import OrderedDict
+from itertools import count
 from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
@@ -19,6 +20,9 @@ import admin_roles
 import billing
 import branding
 import campaigns
+import consent
+from abuse_guard import AbuseGuard
+from captcha_guard import CaptchaGuard
 import main
 import payment_store
 import reviews
@@ -82,18 +86,22 @@ def actions(method):
             if button.callback_data is not None}
 
 
-class DispatcherRoutingTests(unittest.IsolatedAsyncioTestCase):
+class DispatcherFixture(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         tmp = tempfile.TemporaryDirectory(prefix="antiscam-routing-")
         self.addCleanup(tmp.cleanup)
         for change in (
             patch.object(storage, "DB_PATH", Path(tmp.name) / "test.db"),
+            # Surface handler errors instead of letting the production error screen mask them.
+            patch.object(main.dp.errors, "handlers", []),
             patch.object(billing, "ADMIN_ID", OWNER),
             patch.object(billing, "PRICE", 100),
             patch.object(billing, "FREE_DAILY", 30),
             patch.object(main, "bot_username", "offline_antiscam_bot"),
-            patch.object(main, "file_ids", {}), patch.object(main, "captchas", {}),
-            patch.object(main, "recent", defaultdict(deque)), patch.object(main, "report_cache", {}),
+            patch.object(main, "file_ids", {}), patch.object(main, "captcha_state", CaptchaGuard()),
+            patch.object(main, "recent", OrderedDict()), patch.object(main, "captcha_notices", OrderedDict()),
+            patch.object(main, "traffic_guard", AbuseGuard(clock=count(0, 20).__next__)),
+            patch.object(consent, "sessions", consent.Sessions()), patch.object(main, "report_cache", {}),
             patch.object(admin, "state", {}), patch.object(support_tickets, "_drafts", {}),
             patch.object(reviews, "sessions", reviews.Sessions()),
             patch.object(safety_center, "sessions", safety_center.Sessions()),
@@ -102,11 +110,12 @@ class DispatcherRoutingTests(unittest.IsolatedAsyncioTestCase):
         ):
             change.start()
             self.addCleanup(change.stop)
-        for module in (storage, payment_store, admin_roles, campaigns, support_tickets, reviews, branding):
+        for module in (storage, consent, payment_store, admin_roles, campaigns, support_tickets, reviews, branding):
             await module.init()
         for uid in (OWNER, DELEGATE, ALICE, BOB):
             await storage.save_user(uid, "verified", 1)
             await storage.save_user(uid, "lang", "en")
+            await consent.record_decision(uid, True)
         await admin_roles.grant_role(OWNER, DELEGATE)
         self.session = OfflineTelegramSession()
         self.bot = Bot(token=f"{BOT_ID}:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", session=self.session)
@@ -155,6 +164,8 @@ class DispatcherRoutingTests(unittest.IsolatedAsyncioTestCase):
                     return action
         self.fail(f"No callback action {startswith!r} in recorded methods")
 
+
+class DispatcherRoutingTests(DispatcherFixture):
     async def test_unrelated_navigation_closes_scam_and_admin_input(self):
         for data in ("premium", "lang:ru", "guide:0", "quiz:0:0", "invite", "terms", "mode", "history", "admin:grant"):
             with self.subTest(data=data):
@@ -277,17 +288,17 @@ class DispatcherRoutingTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn(secret, serialized)
         self.assertEqual((await storage.history(ALICE))[0], {"warning": 1})
 
-    async def test_payment_terms_available_before_verification_but_support_is_captcha_gated(self):
+    async def test_payment_terms_and_support_entry_available_before_consent_and_verification(self):
         calls = await self.feed_message(TARGET, "/paysupport")
         names = [method.__api_method__ for method in calls]
         self.assertIn("sendMessage", names)
         self.assertNotIn("sendPhoto", names)
         self.assertFalse((await storage.get_user(TARGET))[0])
         self.assertTrue(any("support:home" in actions(method) for method in calls))
-        gated = await self.feed_callback(TARGET, "support:home")
-        self.assert_one_ack(gated)
-        self.assertTrue(any(method.__api_method__ == "sendPhoto" for method in gated))
-        self.assertIn(TARGET, main.captchas)
+        help_calls = await self.feed_callback(TARGET, "support:home")
+        self.assert_one_ack(help_calls)
+        self.assertTrue(any("support:new" in actions(method) for method in help_calls))
+        self.assertFalse(await consent.has_accepted(TARGET))
         self.assertNotIn(TARGET, support_tickets._drafts)
         self.assertEqual(await storage.used_today(TARGET), 0)
 

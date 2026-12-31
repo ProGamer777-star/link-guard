@@ -11,6 +11,7 @@ from aiogram.exceptions import TelegramAPIError, TelegramRetryAfter
 from aiogram.types import CallbackQuery, FSInputFile, InlineKeyboardButton, InlineKeyboardMarkup
 
 import billing
+import consent
 import storage
 
 router = Router()
@@ -100,11 +101,11 @@ async def has_news(user_id):
 
 
 async def recipients():
-    return await storage._rows("SELECT u.id,u.lang FROM users u JOIN campaign_subscribers c ON u.id=c.user_id WHERE u.verified=1 AND c.opted_in=1 ORDER BY u.id")
+    return await storage._rows("SELECT u.id,u.lang FROM users u JOIN campaign_subscribers c ON u.id=c.user_id JOIN legal_decisions ld ON ld.user_id=u.id AND ld.version=? AND ld.accepted=1 WHERE u.verified=1 AND c.opted_in=1 ORDER BY u.id", consent.legal.VERSION)
 
 
 async def recipient_language(user_id):
-    rows = await storage._rows("SELECT u.lang FROM users u JOIN campaign_subscribers c ON u.id=c.user_id WHERE u.id=? AND u.verified=1 AND c.opted_in=1",user_id)
+    rows = await storage._rows("SELECT u.lang FROM users u JOIN campaign_subscribers c ON u.id=c.user_id JOIN legal_decisions ld ON ld.user_id=u.id AND ld.version=? AND ld.accepted=1 WHERE u.id=? AND u.verified=1 AND c.opted_in=1",consent.legal.VERSION,user_id)
     return _lang(rows[0][0]) if rows else None
 
 

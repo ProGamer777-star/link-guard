@@ -244,6 +244,12 @@ def _draft_for(user_id):
     return draft
 
 
+def has_user_draft(user_id: int) -> bool:
+    """Only a user's own new support ticket can bypass onboarding for their rights."""
+    draft = _draft_for(user_id)
+    return bool(draft and draft.kind == "new")
+
+
 async def init() -> None:
     async with storage._db() as db:
         await db.execute("BEGIN IMMEDIATE")

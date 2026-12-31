@@ -14,6 +14,7 @@ import admin_overview
 import admin_roles
 import billing
 import campaigns
+import consent
 import payment_store
 import reviews
 import storage
@@ -64,6 +65,7 @@ class OverviewTests(TemporaryDatabaseTest):
     async def asyncSetUp(self):
         await super().asyncSetUp()
         await payment_store.init()
+        await consent.init()
         await campaigns.init()
         await support_tickets.init()
         await reviews.init()
@@ -95,6 +97,7 @@ class OverviewTests(TemporaryDatabaseTest):
         with patch.object(admin_overview.time, "time", return_value=NOW):
             for user in (INVITER, DELEGATE, EXPIRED, OPTED_OUT, PENDING_INVITER):
                 await storage.save_user(user, "verified", 1)
+                await consent.record_decision(user, True)
             await storage.save_user(EXPIRED, "premium_until", NOW - DAY)
             await storage.save_user(EXPIRED, "ref_count", 700)  # legacy counter is not a confirmed new invitation
             await storage.save_user(PENDING_INVITER, "premium_until",

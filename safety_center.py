@@ -13,7 +13,7 @@ import time
 from texts.safety import COPY
 from texts import TEXTS
 
-SCREEN_NAMES = frozenset({"safety", "settings", "scam", "privacy"})
+SCREEN_NAMES = frozenset({"checks", "protection", "account_hub", "helpdesk", "safety", "settings", "scam", "privacy"})
 TOPICS = ("account", "payment", "device")
 TEXT_TTL = 300
 ERASE_TTL = 300
@@ -103,27 +103,54 @@ class Sessions:
 sessions = Sessions()
 
 
-def screen(name: str, lang: str):
-    """Render a safety/settings screen using plain rows; the caller builds Telegram markup."""
+def navigation(lang: str, parent: str = "menu"):
+    """Top-level categories return home; detail pages also offer their immediate parent."""
+    t = TEXTS[lang]
+    home = (t["btn_menu"], "screen:menu")
+    return [home] if parent == "menu" else [(t["btn_back"], f"screen:{parent}"), home]
+
+
+def screen(name: str, lang: str, *, offer_premium: bool = False):
+    """Render category and self-service screens with existing localized media assets."""
     c, t = COPY[lang], TEXTS[lang]
-    if name == "safety":
+    picture = name
+    parent = "menu"
+    if name == "checks":
+        picture = "menu"
+        rows = [[(t["btn_link"], "screen:link"), (t["btn_file"], "screen:file")],
+                [(t["btn_qr"], "screen:qr"), (c["btn_scam"], "screen:scam")]]
+    elif name == "protection":
+        picture = "safety"
+        rows = [[(t["btn_connect"], "screen:connect")],
+                [(c["btn_safety"], "screen:safety")],
+                [(t["btn_guide"], "screen:guide"), (t["btn_quiz"], "quiz:0:0")]]
+    elif name == "account_hub":
+        picture = "menu"
+        rows = [[(c["btn_invite"], "invite")],
+                [(c["btn_my_data"], "screen:privacy")],
+                [(c["btn_reviews"], "reviews:home")]]
+        if offer_premium:
+            rows[0].insert(0, (t["btn_premium"], "premium"))
+    elif name == "helpdesk":
+        picture = "about"
+        rows = [[(c["btn_how"], "screen:help"), (c["btn_support"], "support:home")],
+                [(c["btn_payment_terms"], "terms"), (t["btn_credits"], "screen:credits")]]
+    elif name == "safety":
+        parent = "protection"
         rows = [[(c["topics"][topic]["title"], f"safety:incident:{topic}:0")] for topic in TOPICS]
-        rows.extend([[(c["btn_scam"], "screen:scam")], [(c["btn_privacy"], "screen:privacy")],
-                     [(t["btn_back"], "screen:menu")]])
     elif name == "settings":
-        rows = [[(t["btn_lang"], "screen:lang"), (c["btn_privacy"], "screen:privacy")],
-                [(c["btn_news"], "campaigns:news"), (c["btn_support"], "support:home")],
-                [(c["btn_reviews"], "reviews:home")], [(t["btn_terms"], "terms"), (t["btn_credits"], "screen:credits")],
-                [(t["btn_back"], "screen:menu")]]
+        rows = [[(t["btn_lang"], "screen:lang"), (c["btn_news"], "campaigns:news")],
+                [(c["btn_agreement"], "legal:terms")], [(c["btn_policy"], "legal:privacy")]]
     elif name == "scam":
-        rows = [[(t["btn_back"], "screen:safety"), (t["btn_menu"], "screen:menu")]]
+        parent = "checks"
+        rows = []
     elif name == "privacy":
+        parent = "account_hub"
         rows = [[(t["btn_history"], "history"), (c["btn_history_export"], "history:export")],
-                [(c["btn_erase"], "history_clear")],
-                [(t["btn_back"], "screen:settings"), (t["btn_menu"], "screen:menu")]]
+                [(c["btn_erase"], "history_clear")], [(c["btn_policy"], "legal:privacy")]]
     else:
         raise ValueError("Unknown safety screen")
-    return name, c[name], rows
+    return picture, c[name], [*rows, navigation(lang, parent)]
 
 
 def parse_incident(data: str):

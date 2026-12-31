@@ -298,6 +298,9 @@ class PrivacyIntegration(TemporaryDatabase):
 class CampaignAndBrandingIntegration(TemporaryDatabase):
     async def test_news_defaults_off_verified_opt_in_and_owner_only_preview(self):
         import campaigns
+        import consent
+        await consent.init()
+        await consent.record_decision(ALICE, True)
         await campaigns.init()
         await storage.save_user(ALICE, "verified", 1)
         await storage.save_user(ALICE, "lang", "uk")

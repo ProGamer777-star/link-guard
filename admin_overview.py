@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 
 import admin_roles
+import consent
 import reviews
 import storage
 
@@ -105,6 +106,7 @@ SELECT u.verified_users, u.active_premium, d.checks_today, d.active_today,
        (SELECT COUNT(*) FROM delegated_admins WHERE granted_by = :owner AND user_id != :owner),
        (SELECT COUNT(*) FROM support_tickets WHERE status = 'open'),
        (SELECT COUNT(*) FROM campaign_subscribers c JOIN users v ON v.id = c.user_id
+        JOIN legal_decisions ld ON ld.user_id=v.id AND ld.version=:legal_version AND ld.accepted=1
         WHERE c.opted_in = 1 AND v.verified = 1),
        rv.total, rv.verified, rv.verified_average, rv.pending,
        f.month, f.total
@@ -118,7 +120,7 @@ async def owner(actor: int) -> OwnerOverview:
     if not admin_roles.is_owner(actor):
         raise PermissionError("Owner access required")
     now, day = _query_time()
-    params = {"now": now, "day": day, "owner": actor, "rolling_month": now - 30 * 86400}
+    params = {"now": now, "day": day, "owner": actor, "rolling_month": now - 30 * 86400, "legal_version": consent.legal.VERSION}
     async with storage._db() as db:
         async with db.execute(_OWNER_SQL, params) as cur:
             row = await cur.fetchone()
